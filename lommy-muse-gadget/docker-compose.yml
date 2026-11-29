@@ -1,60 +1,39 @@
 version: "3.7"
 
 services:
-  # Umbrel's app proxy puts the web UI behind the Umbrel login. The UI can
-  # change what Muse may do on this device (Docker access, API keys, the SDK
-  # token), so it must never be reachable without signing in.
+  # Puts the web UI behind the Umbrel login. It controls what Muse may do.
   app_proxy:
     environment:
       APP_HOST: lommy-muse-gadget_musegadget_1
       APP_PORT: 8756
 
   musegadget:
-    # Prebuilt for amd64 and arm64 by GitHub Actions
-    # (.github/workflows/build-image.yml) on every push — installing the app
-    # just pulls the right architecture, no build step.
+    # Multi-arch (amd64 + arm64), built by .github/workflows/build-image.yml.
     image: ghcr.io/thefuckisalommy/lommy-muse-gadget:latest
     restart: on-failure
     stop_grace_period: 1m
-    # Optional token pre-seed (advanced): create ${APP_DATA_DIR}/token.env
-    # containing MUSE_GADGET_TOKEN=mgst_... before installing. Most users
-    # skip this and enter the token in the app's web UI instead.
-    # The file is never committed to git. (Its variables reach the
-    # container directly; the entrypoint hands the token to the daemon.)
+    # Optional pre-seed: ${APP_DATA_DIR}/token.env with MUSE_GADGET_TOKEN=mgst_...
+    # Most users enter the token in the web UI instead.
     env_file:
       - path: ${APP_DATA_DIR}/token.env
         required: false
     environment:
-      # The daemon's local socket must live somewhere the unprivileged
-      # gadget user can write (the SDK default /run/musegadget is root-only
-      # and would crash-loop the daemon).
+      # The SDK's default socket dir is root-only; gadget must be able to write it.
       - MUSEGADGET_SOCKET=/data/state/musegadget.sock
-      # Fallback for the entrypoint's docker-group detection: the entrypoint
-      # reads the GID straight from the socket, so this only matters if the
-      # socket is missing at boot.
+      # Fallback only: the entrypoint reads the GID from the socket.
       - DOCKER_GID=${DOCKER_GID:-997}
       - TZ=${TZ:-UTC}
     volumes:
-      # Persisted device identity + pairing state (owned by gadget).
+      # Device identity and pairing (owned by gadget).
       - ${APP_DATA_DIR}/data/state:/data/state
-      # Web UI settings: SDK token, Docker toggle, integration keys, fix
-      # backups. A separate volume so the gadget user — and therefore Muse's
-      # shell commands — cannot rename or replace it.
+      # UI settings: token, Docker toggle, keys. Separate so gadget can't touch it.
       - ${APP_DATA_DIR}/data/control:/data/control
-      # Manage sibling Umbrel app containers (Portainer-style).
+      # Manage other Umbrel apps' containers (when Docker access is on).
       - /var/run/docker.sock:/var/run/docker.sock
-      # Talk to the host's BlueZ over D-Bus for Bluetooth LE pairing.
+      # Host BlueZ over D-Bus, for Bluetooth LE pairing.
       - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
-      # Read/write view of the host's BlueZ config. The setup page reads it
-      # to detect the missing Android-pairing MTU tweak, and — only when the
-      # user explicitly confirms in the web UI — the root entrypoint applies
-      # the one-line fix (original backed up to /data/control, restorable
-      # from the page). The app never writes here on its own.
+      # Written only when you apply a Bluetooth fix in the web UI.
       - /etc/bluetooth:/host-bluetooth:rw
-      # Host systemd units (rw) for the optional iPhone pairing fix: writes a
-      # bluetooth.service drop-in that restarts bluetoothd without the battery
-      # plugin. Only written when the user explicitly confirms in the web UI;
-      # the root entrypoint applies it, and restore removes the drop-in.
       - /etc/systemd/system:/host-systemd:rw
       - /etc/localtime:/etc/localtime:ro
-    # No published port: Umbrel's app_proxy (above) serves 8756 on the host.
+    # No published port: app_proxy serves 8756 on the host.

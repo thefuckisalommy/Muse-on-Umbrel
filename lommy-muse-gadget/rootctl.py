@@ -1,34 +1,32 @@
 #!/usr/bin/env python3
 """Root-side helpers for the entrypoint supervisor.
 
-Everything here runs as root inside the container, so it must never trust
-a path that a less privileged user can write to. Three accounts matter:
+Three accounts share the container:
 
-- ``gadget``: runs the musegadget daemon and therefore every shell command
-  Muse sends from chat. It owns /data/state (the SDK's state dir).
-- ``museui``: runs the web UI (status.py). It owns /data/control/ui.
-- ``root``: this file, bt_fix.py and entrypoint.sh.
+- ``gadget`` runs the daemon, so every command Muse sends runs as it.
+  It owns /data/state.
+- ``museui`` runs the web UI. It owns /data/control/ui.
+- ``root`` runs this file, bt_fix.py and entrypoint.sh.
 
-Layout of /data/control (its own volume, so gadget cannot rename it):
+/data/control layout (a separate volume, so gadget can't rename it):
 
-    /data/control                root:root      0755
-    /data/control/ui             museui:museui  0700  token + UI requests
-    /data/control/sys            root:museui    0750  results, flags, logs
-    /data/control/integrations   museui:gadget  2750  registry (0640)
-    /data/control/integrations/keys
-                                 museui:gadget  2750  keys: 0640 on, 0600 off
+    /data/control                    root:root      0755
+    /data/control/ui                 museui:museui  0700  token, requests
+    /data/control/sys                root:museui    0750  results, flags, logs
+    /data/control/integrations       museui:gadget  2750  registry (0640)
+    /data/control/integrations/keys  museui:gadget  2750  keys: 0640 on, 0600 off
 
-Files in /data/state and /data/control/ui are read with O_NOFOLLOW, as
-regular files only, with a size cap, and are never chowned or written by
-root. Root writes only into /data/control/sys, which nobody else can write.
+Root never writes into a directory another user controls, and reads
+from them only via ``read_untrusted`` (no symlinks, regular files only).
 
-Usage (from entrypoint.sh):
-    rootctl.py setup              create/repair the layout
-    rootctl.py migrate            move pre-0.1.0-17 control files out of /data/state
-    rootctl.py take-request NAME  print and delete ui/NAME.request
-    rootctl.py sync-device        refresh sys/device.json (BLE MAC, paired)
+Usage: rootctl.py setup | migrate | sync-device | read-token
+       rootctl.py take-request NAME
+       rootctl.py result NAME ACTION true|false MESSAGE
 """
 
+from __future__ import annotations
+
+import contextlib
 import grp
 import json
 import os
@@ -49,26 +47,37 @@ KEYS_DIR = INTEG_DIR / "keys"
 GADGET = "gadget"
 MUSEUI = "museui"
 MAX_READ = 64 * 1024
+
 REQUEST_RE = re.compile(r"[a-z0-9]{1,16}")
+REQUEST_NAME_RE = re.compile(r"[a-z0-9_]{1,32}")
 APP_ID_RE = re.compile(r"[a-z0-9][a-z0-9:-]{0,80}")
 SDK_TOKEN_RE = re.compile(r"mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
 
 
-def _uid(name):
+def uid_of(name: str) -> int:
     return pwd.getpwnam(name).pw_uid
 
 
-def _gid(name):
+def gid_of(name: str) -> int:
     return grp.getgrnam(name).gr_gid
 
 
-# -- Safe reads of files other users control --------------------------------
+def unlink_quiet(path: str | Path, dir_fd: int | None = None) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(path, dir_fd=dir_fd)
 
-def read_untrusted(path, limit=MAX_READ, dir_fd=None):
-    """Read a regular file without following a symlink in its last
-    component, without blocking on FIFOs/devices, and capped at ``limit``
-    bytes. Returns bytes, or None if it is missing or not a regular file."""
+
+# -- Reading files other users control ----------------------------------------
+
+
+def read_untrusted(
+    path: str | Path, limit: int = MAX_READ, dir_fd: int | None = None
+) -> bytes | None:
+    """Read a regular file without following a final symlink or blocking.
+
+    Returns None if the file is missing, not regular, or over ``limit``.
+    """
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         fd = os.open(path, flags, dir_fd=dir_fd)
@@ -77,43 +86,35 @@ def read_untrusted(path, limit=MAX_READ, dir_fd=None):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        chunks, total = [], 0
-        while total <= limit:
-            chunk = os.read(fd, min(65536, limit + 1 - total))
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - len(data)))
             if not chunk:
                 break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total > limit:
-            return None
-        return b"".join(chunks)
+            data += chunk
+        return None if len(data) > limit else data
     finally:
         os.close(fd)
 
 
-def _unlink_quiet(path, dir_fd=None):
-    try:
-        os.unlink(path, dir_fd=dir_fd)
-    except OSError:
-        pass
+# -- Writing --------------------------------------------------------------------
 
 
-# -- Writes into directories only root (and their owner) can write -----------
+def write_file(
+    path: Path, data: str | bytes, uid: int = 0, gid: int | None = None, mode: int = 0o640
+) -> None:
+    """Atomically write ``data`` with the given owner and mode.
 
-def write_file(path, data, uid=0, gid=None, mode=0o640):
-    """Atomically write ``data`` to ``path``. Only call this for paths in a
-    directory no unprivileged user can write to (sys/), or in a directory
-    whose owner is the intended owner of the file (we never follow links:
-    the temp file is created with O_EXCL and renamed over the target)."""
-    path = Path(path)
+    Only for directories no less-trusted user can write to.
+    """
     if gid is None:
-        gid = _gid(MUSEUI)
+        gid = gid_of(MUSEUI)
     if isinstance(data, str):
         data = data.encode()
-    tmp = path.with_name(".%s.%d.tmp" % (path.name, os.getpid()))
-    _unlink_quiet(tmp)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                 | os.O_CLOEXEC, 0o600)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    unlink_quiet(tmp)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(tmp, flags, 0o600)
     try:
         os.write(fd, data)
         os.fchown(fd, uid, gid)
@@ -121,195 +122,195 @@ def write_file(path, data, uid=0, gid=None, mode=0o640):
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(tmp, path)
+    tmp.replace(path)
 
 
-def write_sys(name, data, mode=0o640):
+def write_sys(name: str, data: str | bytes, mode: int = 0o640) -> None:
     """Write a root-owned, museui-readable file into sys/."""
-    write_file(SYS_DIR / name, data, uid=0, gid=_gid(MUSEUI), mode=mode)
+    write_file(SYS_DIR / name, data, uid=0, gid=gid_of(MUSEUI), mode=mode)
 
 
-def write_result(name, action, ok, message):
-    write_sys(name + ".result", json.dumps({
-        "action": action,
-        "ok": bool(ok),
-        "message": message,
-        "at": int(time.time()),
-    }) + "\n")
+def write_result(name: str, action: str, ok: bool, message: str) -> None:
+    record = {"action": action, "ok": ok, "message": message, "at": int(time.time())}
+    write_sys(f"{name}.result", json.dumps(record) + "\n")
 
 
-def take_request(name):
-    """Return the (lower-cased, validated) content of ui/NAME.request and
-    delete it, or None if there is no valid request."""
-    path = UI_DIR / (name + ".request")
+def take_request(name: str) -> str | None:
+    """Consume ui/NAME.request; return its validated value, if any."""
+    path = UI_DIR / f"{name}.request"
     raw = read_untrusted(path, limit=64)
-    _unlink_quiet(path)
+    unlink_quiet(path)
     if raw is None:
         return None
     value = raw.decode("ascii", "replace").strip().lower()
     return value if REQUEST_RE.fullmatch(value) else None
 
 
-# -- Layout -------------------------------------------------------------------
+# -- Layout ---------------------------------------------------------------------
 
-def _ensure_dir(path, uid, gid, mode):
-    """Create ``path`` (parent must be root-owned) and force owner/mode.
-    Anything that is not a real directory is moved out of the way."""
+
+def ensure_dir(path: Path, uid: int, gid: int, mode: int) -> None:
+    """Create ``path`` with this owner/mode; move aside anything that isn't a dir."""
     try:
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode):
-            os.rename(path, "%s.invalid.%d" % (path, int(time.time())))
-            raise FileNotFoundError
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            path.rename(f"{path}.invalid.{int(time.time())}")
+            path.mkdir(mode=0o700)
     except FileNotFoundError:
-        os.mkdir(path, 0o700)
+        path.mkdir(mode=0o700)
     os.chown(path, uid, gid, follow_symlinks=False)
-    os.chmod(path, mode)
+    path.chmod(mode)
 
 
-def setup():
-    root, ui_uid, ui_gid, g_gid = 0, _uid(MUSEUI), _gid(MUSEUI), _gid(GADGET)
+def setup() -> int:
+    ui_uid, ui_gid, gadget_gid = uid_of(MUSEUI), gid_of(MUSEUI), gid_of(GADGET)
     CONTROL.mkdir(parents=True, exist_ok=True)
-    os.chown(CONTROL, root, root)
-    os.chmod(CONTROL, 0o755)
-    _ensure_dir(UI_DIR, ui_uid, ui_gid, 0o700)
-    _ensure_dir(SYS_DIR, root, ui_gid, 0o750)
-    # setgid so files museui creates here are group gadget (readable by
-    # Muse when the UI grants 0640, unreadable at 0600).
-    _ensure_dir(INTEG_DIR, ui_uid, g_gid, 0o2750)
-    _ensure_dir(KEYS_DIR, ui_uid, g_gid, 0o2750)
+    os.chown(CONTROL, 0, 0)
+    CONTROL.chmod(0o755)
+    ensure_dir(UI_DIR, ui_uid, ui_gid, 0o700)
+    ensure_dir(SYS_DIR, 0, ui_gid, 0o750)
+    # setgid: files the UI creates here get group gadget.
+    ensure_dir(INTEG_DIR, ui_uid, gadget_gid, 0o2750)
+    ensure_dir(KEYS_DIR, ui_uid, gadget_gid, 0o2750)
     return 0
 
 
-# -- One-time migration from the old layout ------------------------------------
+# -- Migration from the pre-0.1.0-17 layout -------------------------------------
 
-def _migrate_file(src_name, dest, uid, gid, mode, validate=None):
-    """Copy STATE/src_name (untrusted) to ``dest`` if dest doesn't exist yet,
-    then delete the source."""
-    src = STATE / src_name
-    try:
-        os.lstat(src)
-    except OSError:
+
+def migrate_file(
+    name: str, dest: Path, owner: tuple[int, int], mode: int, valid=lambda _data: True
+) -> None:
+    """Copy STATE/name to ``dest`` (if dest is new and data is valid), then delete it."""
+    src = STATE / name
+    if not src.is_symlink() and not src.exists():
         return
     data = read_untrusted(src)
-    if data is not None and not dest.exists():
-        if validate is None or validate(data):
-            write_file(dest, data, uid=uid, gid=gid, mode=mode)
-            print("migrated %s -> %s" % (src, dest))
-    _unlink_quiet(src)
+    if data is not None and not dest.exists() and valid(data):
+        write_file(dest, data, uid=owner[0], gid=owner[1], mode=mode)
+        print(f"migrated {src} -> {dest}")
+    unlink_quiet(src)
 
 
-def _migrate_keys():
+def migrate_keys() -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        dfd = os.open(STATE / "keys", os.O_RDONLY | os.O_DIRECTORY
-                      | os.O_NOFOLLOW | os.O_CLOEXEC)
+        dfd = os.open(STATE / "keys", flags)
     except OSError:
         return
-    ui_uid, g_gid = _uid(MUSEUI), _gid(GADGET)
+    ui_uid, gadget_gid = uid_of(MUSEUI), gid_of(GADGET)
     try:
         for name in os.listdir(dfd):
-            if APP_ID_RE.fullmatch(name):
+            dest = KEYS_DIR / name
+            if APP_ID_RE.fullmatch(name) and not dest.exists():
                 data = read_untrusted(name, dir_fd=dfd)
-                dest = KEYS_DIR / name
-                if data is not None and not dest.exists():
-                    # 0600 until the UI reconciles modes with the registry
-                    write_file(dest, data, uid=ui_uid, gid=g_gid, mode=0o600)
-                    print("migrated key for %s" % name)
-            _unlink_quiet(name, dir_fd=dfd)
+                if data is not None:
+                    # 0600 until the UI matches modes to the registry.
+                    write_file(dest, data, uid=ui_uid, gid=gadget_gid, mode=0o600)
+                    print(f"migrated key for {name}")
+            unlink_quiet(name, dir_fd=dfd)
     finally:
         os.close(dfd)
-    try:
-        os.rmdir(STATE / "keys")
-    except OSError:
-        pass
+    with contextlib.suppress(OSError):
+        (STATE / "keys").rmdir()
 
 
-def _compat_link(name, target):
-    """Leave a symlink in /data/state pointing at the new location, so Muse
-    habits like `cat /data/state/keys/immich` keep working. Created with
-    os.symlink (never follows anything) and handed to gadget with lchown."""
+def compat_link(name: str, target: Path) -> None:
+    """Point the old /data/state path at the new location (never overwrites)."""
     link = STATE / name
-    try:
-        os.lstat(link)
-        return  # something is already there; leave it alone
-    except FileNotFoundError:
-        pass
-    try:
-        os.symlink(target, link)
-        os.lchown(link, _uid(GADGET), _gid(GADGET))
-    except OSError:
-        pass
+    if link.is_symlink() or link.exists():
+        return
+    with contextlib.suppress(OSError):
+        link.symlink_to(target)
+        os.lchown(link, uid_of(GADGET), gid_of(GADGET))
 
 
-def migrate():
-    ui_uid, ui_gid, g_gid = _uid(MUSEUI), _gid(MUSEUI), _gid(GADGET)
-    _migrate_file("sdk_token", UI_DIR / "sdk_token", ui_uid, ui_gid, 0o600,
-                  validate=lambda d: SDK_TOKEN_RE.fullmatch(d.decode("ascii", "replace").strip()))
-    _migrate_file("docker_enabled", SYS_DIR / "docker_enabled", 0, ui_gid, 0o640,
-                  validate=lambda d: d.strip() in (b"0", b"1"))
-    _migrate_file("integrations.json", INTEG_DIR / "integrations.json", ui_uid, g_gid, 0o640)
-    _migrate_file("main.conf.bak", SYS_DIR / "main.conf.bak", 0, ui_gid, 0o640)
-    _migrate_file("main.conf.bak.meta", SYS_DIR / "main.conf.bak.meta", 0, ui_gid, 0o640)
-    _migrate_keys()
-    # Stale requests/results/pair bookkeeping from the old layout: drop them.
-    for name in ("bt_fix.request", "bt_fix.result", "bt_iphone.request",
-                 "bt_iphone.result", "docker_access.request",
-                 "docker_access.result", "pair_until", "pair.pid", "pair.log"):
-        _unlink_quiet(STATE / name)
-    _compat_link("keys", str(KEYS_DIR))
-    _compat_link("integrations.json", str(INTEG_DIR / "integrations.json"))
+def migrate() -> int:
+    ui = (uid_of(MUSEUI), gid_of(MUSEUI))
+    sys_file = (0, gid_of(MUSEUI))
+    registry = (uid_of(MUSEUI), gid_of(GADGET))
+
+    def valid_token(data: bytes) -> bool:
+        return bool(SDK_TOKEN_RE.fullmatch(data.decode("ascii", "replace").strip()))
+
+    migrate_file("sdk_token", UI_DIR / "sdk_token", ui, 0o600, valid_token)
+    migrate_file(
+        "docker_enabled",
+        SYS_DIR / "docker_enabled",
+        sys_file,
+        0o640,
+        lambda data: data.strip() in {b"0", b"1"},
+    )
+    migrate_file("integrations.json", INTEG_DIR / "integrations.json", registry, 0o640)
+    migrate_file("main.conf.bak", SYS_DIR / "main.conf.bak", sys_file, 0o640)
+    migrate_file("main.conf.bak.meta", SYS_DIR / "main.conf.bak.meta", sys_file, 0o640)
+    migrate_keys()
+    stale = (
+        "bt_fix.request",
+        "bt_fix.result",
+        "bt_iphone.request",
+        "bt_iphone.result",
+        "docker_access.request",
+        "docker_access.result",
+        "pair_until",
+        "pair.pid",
+        "pair.log",
+    )
+    for name in stale:
+        unlink_quiet(STATE / name)
+    compat_link("keys", KEYS_DIR)
+    compat_link("integrations.json", INTEG_DIR / "integrations.json")
     return 0
 
 
-# -- Device info snapshot for the UI ------------------------------------------------
+# -- Device info for the UI -----------------------------------------------------
 
-def sync_device():
-    """The SDK keeps identity.json/pairing.json at mode 600 in gadget's
-    state dir, which the UI cannot read. Publish just what the UI shows."""
+
+def sync_device() -> int:
+    """Publish the BLE MAC and paired flag (the SDK's files are gadget-only)."""
     mac = ""
     raw = read_untrusted(STATE / "identity.json")
     if raw:
         try:
             mac = str(json.loads(raw).get("mac", ""))
-        except Exception:
+        except (ValueError, AttributeError):
             mac = ""
     if not MAC_RE.fullmatch(mac):
         mac = ""
-    try:
-        paired = stat.S_ISREG(os.lstat(STATE / "pairing.json").st_mode)
-    except OSError:
-        paired = False
+    pairing = STATE / "pairing.json"
+    paired = not pairing.is_symlink() and pairing.is_file()
     write_sys("device.json", json.dumps({"mac": mac, "paired": paired}) + "\n")
     return 0
 
 
-def main(argv):
-    if len(argv) < 2:
-        print(__doc__, file=sys.stderr)
-        return 2
-    cmd = argv[1]
-    if cmd == "setup":
-        return setup()
-    if cmd == "migrate":
-        return migrate()
-    if cmd == "sync-device":
-        return sync_device()
-    if cmd == "read-token":
-        raw = read_untrusted(UI_DIR / "sdk_token", limit=256)
-        token = raw.decode("ascii", "replace").strip() if raw else ""
-        if not token:
-            return 1
-        sys.stdout.write(token)
-        return 0
-    if cmd == "take-request" and len(argv) == 3 and REQUEST_RE.fullmatch(argv[2].replace("_", "")):
-        value = take_request(argv[2])
-        if value is None:
-            return 1
-        print(value)
-        return 0
-    if cmd == "result" and len(argv) == 6:
-        write_result(argv[2], argv[3], argv[4] == "true", argv[5])
-        return 0
-    print("unknown command", file=sys.stderr)
+def read_token() -> int:
+    raw = read_untrusted(UI_DIR / "sdk_token", limit=256)
+    token = raw.decode("ascii", "replace").strip() if raw else ""
+    if not token:
+        return 1
+    sys.stdout.write(token)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    match argv[1:]:
+        case ["setup"]:
+            return setup()
+        case ["migrate"]:
+            return migrate()
+        case ["sync-device"]:
+            return sync_device()
+        case ["read-token"]:
+            return read_token()
+        case ["take-request", name] if REQUEST_NAME_RE.fullmatch(name):
+            value = take_request(name)
+            if value is None:
+                return 1
+            print(value)
+            return 0
+        case ["result", name, action, ok, message]:
+            write_result(name, action, ok == "true", message)
+            return 0
+    print(__doc__, file=sys.stderr)
     return 2
 
 

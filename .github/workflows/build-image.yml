@@ -1,19 +1,19 @@
 name: Build gadget image
 
-# Builds a multi-arch image (linux/arm64 for Raspberry Pi, linux/amd64 for
-# Umbrel Home and other x86 machines) and pushes it to GHCR, so installing
-# the app is just "click install" — Docker pulls the right architecture.
-# Pull requests get the same checks and a build, but nothing is pushed.
+# Lints, then builds the amd64 + arm64 image. Pushes to GHCR only from main;
+# pull requests get the same checks and build without pushing.
 on:
   push:
     branches: [main]
     paths:
       - 'lommy-muse-gadget/**'
       - '.github/workflows/build-image.yml'
+      - 'ruff.toml'
   pull_request:
     paths:
       - 'lommy-muse-gadget/**'
       - '.github/workflows/build-image.yml'
+      - 'ruff.toml'
 
 permissions:
   contents: read
@@ -26,8 +26,17 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Python compiles
-        run: python3 -m py_compile lommy-muse-gadget/*.py
+      - name: Set up Python (matches the image's Debian bookworm)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Lint and type-check Python
+        run: |
+          pip install ruff mypy
+          ruff check .
+          ruff format --check .
+          mypy --ignore-missing-imports --check-untyped-defs lommy-muse-gadget/*.py
 
       - name: Shellcheck entrypoint
         run: shellcheck lommy-muse-gadget/entrypoint.sh

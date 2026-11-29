@@ -191,6 +191,29 @@ up SDK changes: bump the SHA and push — GitHub Actions rebuilds the image
 automatically. Then bump `version` in `umbrel-app.yml` so Umbrel offers the
 update to installed users.
 
+## Development
+
+The app's Python lives in `lommy-muse-gadget/`:
+
+| File | Runs as | Role |
+|------|---------|------|
+| `entrypoint.sh` | root | Supervises the UI, daemon and pairing; applies UI requests |
+| `rootctl.py` | root | Safe file handling for the supervisor (layout, migration, requests) |
+| `bt_fix.py` | root | Applies/reverts the host Bluetooth fixes |
+| `status.py` | museui | HTTP server: routing and request checks |
+| `ui_pages.py` | museui | The HTML |
+| `ui_state.py` | museui | Reads state, sends requests to the supervisor |
+| `integrations.py` | museui | API keys and per-app toggles |
+
+CI runs the same checks you can run locally:
+
+```bash
+pip install ruff mypy
+ruff check . && ruff format --check .
+mypy --ignore-missing-imports --check-untyped-defs lommy-muse-gadget/*.py
+shellcheck lommy-muse-gadget/entrypoint.sh
+```
+
 ## Security notes
 
 - The `gadget` user is unprivileged on the host; its power comes from the
