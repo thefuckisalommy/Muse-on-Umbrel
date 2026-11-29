@@ -1,6 +1,14 @@
 version: "3.7"
 
 services:
+  # Umbrel's app proxy puts the web UI behind the Umbrel login. The UI can
+  # change what Muse may do on this device (Docker access, API keys, the SDK
+  # token), so it must never be reachable without signing in.
+  app_proxy:
+    environment:
+      APP_HOST: lommy-muse-gadget_musegadget_1
+      APP_PORT: 8756
+
   musegadget:
     # Prebuilt for arm64 by GitHub Actions (.github/workflows/build-image.yml)
     # on every push — installing the app just pulls it, no build step.
@@ -10,14 +18,12 @@ services:
     # Optional token pre-seed (advanced): create ${APP_DATA_DIR}/token.env
     # containing MUSE_GADGET_TOKEN=mgst_... before installing. Most users
     # skip this and enter the token in the app's web UI instead.
-    # The file is never committed to git.
+    # The file is never committed to git. (Its variables reach the
+    # container directly; the entrypoint hands the token to the daemon.)
     env_file:
       - path: ${APP_DATA_DIR}/token.env
         required: false
     environment:
-      # The SDK also accepts the token straight from the environment
-      # (MUSEGADGET_SDK_TOKEN), so no token file is baked into the image.
-      - MUSEGADGET_SDK_TOKEN=${MUSE_GADGET_TOKEN}
       # The daemon's local socket must live somewhere the unprivileged
       # gadget user can write (the SDK default /run/musegadget is root-only
       # and would crash-loop the daemon).
@@ -28,8 +34,12 @@ services:
       - DOCKER_GID=${DOCKER_GID:-997}
       - TZ=${TZ:-UTC}
     volumes:
-      # Persisted device identity + pairing state.
+      # Persisted device identity + pairing state (owned by gadget).
       - ${APP_DATA_DIR}/data/state:/data/state
+      # Web UI settings: SDK token, Docker toggle, integration keys, fix
+      # backups. A separate volume so the gadget user — and therefore Muse's
+      # shell commands — cannot rename or replace it.
+      - ${APP_DATA_DIR}/data/control:/data/control
       # Manage sibling Umbrel app containers (Portainer-style).
       - /var/run/docker.sock:/var/run/docker.sock
       # Talk to the host's BlueZ over D-Bus for Bluetooth LE pairing.
@@ -37,7 +47,7 @@ services:
       # Read/write view of the host's BlueZ config. The setup page reads it
       # to detect the missing Android-pairing MTU tweak, and — only when the
       # user explicitly confirms in the web UI — the root entrypoint applies
-      # the one-line fix (original backed up to /data/state, restorable
+      # the one-line fix (original backed up to /data/control, restorable
       # from the page). The app never writes here on its own.
       - /etc/bluetooth:/host-bluetooth:rw
       # Host systemd units (rw) for the optional iPhone pairing fix: writes a
@@ -46,5 +56,4 @@ services:
       # the root entrypoint applies it, and restore removes the drop-in.
       - /etc/systemd/system:/host-systemd:rw
       - /etc/localtime:/etc/localtime:ro
-    ports:
-      - "8756:8756"
+    # No published port: Umbrel's app_proxy (above) serves 8756 on the host.

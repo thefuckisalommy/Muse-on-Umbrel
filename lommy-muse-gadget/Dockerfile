@@ -37,14 +37,19 @@ RUN python3 -m venv --system-site-packages /opt/musegadget/venv \
 
 # Unprivileged account that Muse's commands run as (the --run-as equivalent).
 RUN useradd -m -s /bin/bash gadget
+# Separate account for the web UI, so Muse's commands (as gadget) cannot
+# change the settings that limit them. Fixed, unusual IDs so they never
+# collide with the host's docker group GID.
+RUN groupadd -g 8756 museui \
+    && useradd -u 8756 -g museui -M -d /nonexistent -s /usr/sbin/nologin museui
 
 COPY entrypoint.sh /entrypoint.sh
-COPY status.py /opt/musegadget/status.py
-COPY bt_fix.py /opt/musegadget/bt_fix.py
-COPY integrations.py /opt/musegadget/integrations.py
-RUN chmod +x /entrypoint.sh
+COPY status.py bt_fix.py integrations.py rootctl.py /opt/musegadget/
+RUN chmod 0755 /entrypoint.sh \
+    && chmod 0644 /opt/musegadget/*.py \
+    && python3 -m py_compile /opt/musegadget/*.py
 
-VOLUME ["/data/state"]
+VOLUME ["/data/state", "/data/control"]
 EXPOSE 8756
 
 ENTRYPOINT ["/entrypoint.sh"]

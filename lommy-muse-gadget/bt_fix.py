@@ -2,17 +2,19 @@
 """Apply or revert host Bluetooth fixes, as root.
 
 Invoked by entrypoint.sh (which starts as root) when the unprivileged
-status page drops a request file into /data/state. Never exposed to the
-network directly.
+web UI (user museui) drops a request file into /data/control/ui. Never
+exposed to the network directly. Requests are read with rootctl's
+no-symlink reader; results and backups go to /data/control/sys, which
+only root can write.
 
 Two independent fixes, each with its own request/result files:
 
-- bt_fix.request ("apply"/"restore"): the BlueZ MTU tweak. Backs up
+- ui/bt_fix.request ("apply"/"restore"): the BlueZ MTU tweak. Backs up
   /host-bluetooth/main.conf (the host's /etc/bluetooth), sets
   "ExchangeMTU = 256" under [GATT], then restarts the host's
   bluetooth.service over the system D-Bus.
 
-- bt_iphone.request ("apply"/"restore"): the iPhone pairing fix. Writes
+- ui/bt_iphone.request ("apply"/"restore"): the iPhone pairing fix. Writes
   /host-systemd/bluetooth.service.d/zz-musegadget.conf (the host's
   /etc/systemd/system drop-in) to restart bluetoothd without the battery
   plugin — BlueZ asks iPhones to bond for battery reads, iPhones only
@@ -20,30 +22,25 @@ Two independent fixes, each with its own request/result files:
   Applies via D-Bus daemon-reload + bluetooth.service restart.
   Restore removes the drop-in.
 
-On completion each writes JSON to its .result file and removes its
-request file.
+On completion each writes JSON to sys/<name>.result; the request file is
+removed as soon as it is read.
 """
 
 import json
-import os
 import re
 import shlex
-import shutil
 import sys
-import time
 from pathlib import Path
 
-STATE = Path(os.environ.get("MUSEGADGET_STATE_DIR", "/data/state"))
+import rootctl
+
+SYS = rootctl.SYS_DIR
 HOST_CONF = Path("/host-bluetooth/main.conf")
-REQUEST = STATE / "bt_fix.request"
-RESULT = STATE / "bt_fix.result"
-BACKUP = STATE / "main.conf.bak"
-BACKUP_META = STATE / "main.conf.bak.meta"
+BACKUP = SYS / "main.conf.bak"
+BACKUP_META = SYS / "main.conf.bak.meta"
 
 HOST_SYSTEMD = Path("/host-systemd")
 IPHONE_DROPIN = HOST_SYSTEMD / "bluetooth.service.d" / "zz-musegadget.conf"
-IPHONE_REQUEST = STATE / "bt_iphone.request"
-IPHONE_RESULT = STATE / "bt_iphone.result"
 IPHONE_MARKER = "# Written by the Muse Gadget app (iPhone pairing fix)."
 
 
@@ -91,29 +88,12 @@ def set_mtu(text):
 
 def restart_bluetooth():
     """Restart the host's bluetooth.service over the system D-Bus."""
-    import dbus
-
-    bus = dbus.SystemBus()
-    mgr = dbus.Interface(
-        bus.get_object("org.freedesktop.systemd1", "/org/freedesktop/systemd1"),
-        "org.freedesktop.systemd1.Manager",
-    )
-    mgr.RestartUnit("bluetooth.service", "replace")
+    _systemd_manager().RestartUnit("bluetooth.service", "replace")
 
 
-def write_result(result_path, action, ok, message):
+def write_result(name, action, ok, message):
     try:
-        result_path.write_text(json.dumps({
-            "action": action,
-            "ok": ok,
-            "message": message,
-            "at": int(time.time()),
-        }) + "\n")
-        try:
-            shutil.chown(result_path, user="gadget", group="gadget")
-        except Exception:
-            pass
-        os.chmod(result_path, 0o644)
+        rootctl.write_result(name, action, ok, message)
     except OSError as e:
         print(f"bt_fix: cannot write result: {e}", file=sys.stderr)
 
@@ -126,13 +106,8 @@ def do_apply():
         return True, "ExchangeMTU = 256 is already set — nothing changed."
     # Backup once; never overwrite an existing backup.
     if not BACKUP.exists():
-        BACKUP.write_text(original)
-        BACKUP_META.write_text(json.dumps({"existed": existed}) + "\n")
-        try:
-            shutil.chown(BACKUP, user="gadget", group="gadget")
-            shutil.chown(BACKUP_META, user="gadget", group="gadget")
-        except Exception:
-            pass
+        rootctl.write_sys(BACKUP.name, original)
+        rootctl.write_sys(BACKUP_META.name, json.dumps({"existed": existed}) + "\n")
     HOST_CONF.write_text(new_text)
     try:
         restart_bluetooth()
@@ -171,10 +146,18 @@ def do_restore():
     except Exception:
         meta = {"existed": True}
     if meta.get("existed"):
-        shutil.copy2(BACKUP, HOST_CONF)
+        HOST_CONF.write_text(BACKUP.read_text())
     else:
         try:
             HOST_CONF.unlink()
+        except OSError:
+            pass
+    # The backup has served its purpose. Keeping it would make a later
+    # apply skip the backup step, and a later restore would roll back any
+    # edits made to main.conf in between.
+    for p in (BACKUP, BACKUP_META):
+        try:
+            p.unlink()
         except OSError:
             pass
     try:
@@ -229,6 +212,36 @@ def _systemd_reload_and_restart_bluetooth():
     mgr.RestartUnit("bluetooth.service", "replace")
 
 
+def add_noplugin_battery(argv):
+    """Return (argv, changed) with "battery" added to bluetoothd's
+    --noplugin list. bluetoothd only honours the last --noplugin, so an
+    existing one (e.g. --noplugin=sap) is extended rather than shadowed."""
+    out, merged = [], False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        value = None
+        if a.startswith("--noplugin="):
+            value = a.split("=", 1)[1]
+        elif a in ("--noplugin", "-P") and i + 1 < len(argv):
+            value = argv[i + 1]
+            i += 1
+        elif a.startswith("-P") and len(a) > 2:
+            value = a[2:]
+        if value is None:
+            out.append(a)
+        else:
+            plugins = [p for p in value.split(",") if p]
+            if "battery" in plugins:
+                return argv, False
+            out.append("--noplugin=" + ",".join(plugins + ["battery"]))
+            merged = True
+        i += 1
+    if not merged:
+        out.append("--noplugin=battery")
+    return out, True
+
+
 def do_apply_iphone():
     try:
         if IPHONE_DROPIN.exists():
@@ -247,10 +260,10 @@ def do_apply_iphone():
         return False, ("Could not read bluetooth.service's start command from "
                        "the host — use the manual steps in the setup guide "
                        "instead.")
-    if "--noplugin=battery" in argv:
+    argv, changed = add_noplugin_battery(argv)
+    if not changed:
         return True, ("bluetoothd already runs without the battery plugin — "
                       "nothing changed.")
-    argv = argv + ["--noplugin=battery"]
     dropin = (IPHONE_MARKER + "\n"
               "# BlueZ's battery plugin asks iPhones to bond for battery reads;\n"
               "# iPhones only answer over a bonded link, the gadget refuses, and\n"
@@ -302,37 +315,29 @@ def do_restore_iphone():
                   "start command and the bluetooth service was restarted.")
 
 
-def _process(request_path, result_path, actions):
-    """Handle one pending request file. Returns True if one was processed."""
-    try:
-        action = request_path.read_text().strip().lower()
-    except OSError:
-        return False  # no request pending
+def _process(name, actions):
+    """Handle one pending ui/NAME.request. Returns True if one was processed."""
+    action = rootctl.take_request(name)
+    if action is None:
+        return False  # no (valid) request pending
     try:
         fn = actions.get(action)
         if fn is None:
             ok, message = False, f"Unknown request: {action!r}."
         else:
             ok, message = fn()
-        write_result(result_path, action, ok, message)
+        write_result(name, action, ok, message)
     except Exception as e:  # noqa: BLE001 - never crash the supervisor loop
         try:
-            write_result(result_path, action, False, f"Fix failed: {e}")
+            write_result(name, action, False, f"Fix failed: {e}")
         except Exception:
-            pass
-    finally:
-        try:
-            request_path.unlink()
-        except OSError:
             pass
     return True
 
 
 def main():
-    _process(REQUEST, RESULT,
-             {"apply": do_apply, "restore": do_restore})
-    _process(IPHONE_REQUEST, IPHONE_RESULT,
-             {"apply": do_apply_iphone, "restore": do_restore_iphone})
+    _process("bt_fix", {"apply": do_apply, "restore": do_restore})
+    _process("bt_iphone", {"apply": do_apply_iphone, "restore": do_restore_iphone})
     return 0
 
 

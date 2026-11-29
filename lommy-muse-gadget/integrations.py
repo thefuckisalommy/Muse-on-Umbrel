@@ -4,11 +4,16 @@
 Lets the user hand Muse API access to popular Umbrel apps (Home
 Assistant, Immich, Jellyfin, Nextcloud) with a per-app on/off toggle.
 
-- Keys are stored in /data/state/keys/<app> (mode 600, owned by the
-  unprivileged gadget user). They are never printed, logged, or committed.
-- Toggle state lives in /data/state/integrations.json. Disabling an app
-  chmods its key file to 000, so nothing running as the gadget user —
-  including Muse's own shell commands — can read it until re-enabled.
+Runs inside the web UI, as the 'museui' user. Muse's own shell commands
+run as 'gadget', which is in group gadget but is not the owner of anything
+here, so it can read what the UI grants and cannot change any of it:
+
+- Keys are stored in /data/control/integrations/keys/<app>, owned by
+  museui, group gadget: mode 640 while enabled (Muse can read it), 600
+  while disabled (only the UI can). gadget cannot chmod a file it doesn't
+  own, nor replace one in a directory it can't write.
+- Toggle state lives in /data/control/integrations/integrations.json
+  (mode 640, so Muse can look up base URLs and the enabled flag).
 - This module never emits key material in messages or errors; callers
   must treat keys as opaque.
 """
@@ -16,15 +21,19 @@ Assistant, Immich, Jellyfin, Nextcloud) with a per-app on/off toggle.
 import base64
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-STATE_DIR = Path(os.environ.get("MUSEGADGET_STATE_DIR", "/data/state"))
-KEYS_DIR = STATE_DIR / "keys"
-REGISTRY = STATE_DIR / "integrations.json"
+CONTROL_DIR = Path(os.environ.get("MUSEGADGET_CONTROL_DIR", "/data/control"))
+INTEG_DIR = CONTROL_DIR / "integrations"
+KEYS_DIR = INTEG_DIR / "keys"
+REGISTRY = INTEG_DIR / "integrations.json"
+KEY_MODE_ENABLED = 0o640   # group gadget (Muse) may read
+KEY_MODE_DISABLED = 0o600  # only the UI may read
 
 APPS = {
     "homeassistant": {
@@ -165,6 +174,11 @@ KEY_RE = {
     "jellyfin": r".{8,}",
     "nextcloud": r".{4,}",
 }
+# No control characters anywhere: a newline in a key or header would be
+# rejected by http.client with an error message that quotes the value.
+NO_CTRL_RE = re.compile(r"[^\x00-\x1f\x7f]*")
+HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
+PARAM_NAME_RE = re.compile(r"[A-Za-z0-9_.~-]{1,64}")
 
 
 def definition_for(app):
@@ -208,14 +222,70 @@ def load_registry():
         return {}
 
 
+def _atomic_write(path, text, mode):
+    """Write via a temp file + rename so a crash or a concurrent reader
+    never sees a half-written file. The directories are setgid gadget, so
+    new files get group gadget automatically."""
+    tmp = path.with_name(".%s.%d.tmp" % (path.name, os.getpid()))
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, text.encode())
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
 def save_registry(reg):
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    REGISTRY.write_text(json.dumps(reg, indent=2) + "\n")
-    os.chmod(REGISTRY, 0o600)
+    _atomic_write(REGISTRY, json.dumps(reg, indent=2) + "\n", 0o640)
 
 
 def key_path(app):
     return KEYS_DIR / app
+
+
+def _apply_key_mode(app, enabled):
+    try:
+        os.chmod(key_path(app), KEY_MODE_ENABLED if enabled else KEY_MODE_DISABLED)
+    except OSError:
+        pass
+
+
+def reconcile_permissions():
+    """Make every key file's mode match its toggle (run at UI start-up,
+    e.g. after keys were migrated from the old layout)."""
+    reg = load_registry()
+    try:
+        names = os.listdir(KEYS_DIR)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith("."):
+            continue
+        _apply_key_mode(name, reg.get(name, {}).get("enabled", True))
+
+
+def _clean_base_url(base_url):
+    """Return (url, error)."""
+    base_url = (base_url or "").strip().rstrip("/")
+    if not NO_CTRL_RE.fullmatch(base_url) or " " in base_url:
+        return "", "Base URL can't contain spaces or control characters."
+    parsed = urllib.parse.urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return "", "Base URL must start with http:// or https://."
+    return base_url, None
+
+
+def _redact(message, secret):
+    if secret and len(secret) >= 4:
+        message = message.replace(secret, "•••")
+        message = message.replace(urllib.parse.quote(secret), "•••")
+    return message
 
 
 def app_state(app):
@@ -253,9 +323,9 @@ def all_states():
 
 
 def _valid_key_shape(app, key):
-    import re
-
-    return re.fullmatch(KEY_RE.get(app, r".{4,}"), key or "")
+    key = key or ""
+    return bool(NO_CTRL_RE.fullmatch(key)
+                and re.fullmatch(KEY_RE.get(app, r".{4,}"), key))
 
 
 def set_key(app, base_url, key, username=""):
@@ -264,16 +334,19 @@ def set_key(app, base_url, key, username=""):
     definition = definition_for(app)
     if not definition:
         return False, "Unknown app."
+    key = (key or "").strip()
     if not _valid_key_shape(app, key):
         return False, "That doesn't look like a valid key — check for a paste mistake."
-    base_url = (base_url or "").strip().rstrip("/")
-    if not base_url.startswith(("http://", "https://")):
-        return False, "Base URL must start with http:// or https://."
+    base_url, err = _clean_base_url(base_url)
+    if err:
+        return False, err
+    if definition.get("needs_username"):
+        err = _username_error(username)
+        if err:
+            return False, err
     try:
-        KEYS_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(KEYS_DIR, 0o700)
-        key_path(app).write_text(key.strip() + "\n")
-        os.chmod(key_path(app), 0o600)
+        # Written 0600 first; the toggle below decides whether Muse may read it.
+        _atomic_write(key_path(app), key + "\n", KEY_MODE_DISABLED)
     except OSError:
         return False, "Could not save the key."
     reg = load_registry()
@@ -288,10 +361,7 @@ def set_key(app, base_url, key, username=""):
         entry["username"] = (username or "").strip()
     reg[app] = entry
     save_registry(reg)
-    try:
-        os.chmod(key_path(app), 0o600 if entry["enabled"] else 0o000)
-    except OSError:
-        pass
+    _apply_key_mode(app, entry["enabled"])
     return True, "Key saved."
 
 
@@ -300,9 +370,13 @@ def update_config(app, base_url, username=""):
     definition = definition_for(app)
     if not definition:
         return False, "Unknown app."
-    base_url = (base_url or "").strip().rstrip("/")
-    if not base_url.startswith(("http://", "https://")):
-        return False, "Base URL must start with http:// or https://."
+    base_url, err = _clean_base_url(base_url)
+    if err:
+        return False, err
+    if definition.get("needs_username"):
+        err = _username_error(username)
+        if err:
+            return False, err
     reg = load_registry()
     entry = reg.get(app, {})
     entry["base_url"] = base_url
@@ -313,6 +387,13 @@ def update_config(app, base_url, username=""):
     return True, "Saved."
 
 
+def _username_error(username):
+    username = (username or "").strip()
+    if not NO_CTRL_RE.fullmatch(username) or ":" in username:
+        return "Username can't contain ':' or control characters."
+    return None
+
+
 def set_enabled(app, enabled):
     if not definition_for(app):
         return False, "Unknown app."
@@ -321,12 +402,9 @@ def set_enabled(app, enabled):
     entry["enabled"] = bool(enabled)
     reg[app] = entry
     save_registry(reg)
-    # Real enforcement: an unreadable key cannot be used by anyone,
-    # including Muse's own shell commands on this device.
-    try:
-        os.chmod(key_path(app), 0o600 if enabled else 0o000)
-    except OSError:
-        pass
+    # Real enforcement: Muse's shell commands run as gadget, which can read
+    # the key only through the group bit, and cannot chmod it back.
+    _apply_key_mode(app, enabled)
     return True, "Enabled." if enabled else "Disabled."
 
 
@@ -347,13 +425,19 @@ def remove(app):
 def add_custom(label, base_url, key, auth_scheme, header="", param="",
               username="", test_path="/"):
     """Add a user-defined custom integration. Returns (ok, message)."""
-    import re
-
     label = (label or "").strip()
     if not label:
         return False, "Give the integration a name."
+    if len(label) > 60 or not NO_CTRL_RE.fullmatch(label):
+        return False, "Keep the name under 60 characters, without control characters."
     if auth_scheme not in ("bearer", "header", "token", "basic", "query", "none"):
         return False, "Unknown auth type."
+    header = (header or "X-Api-Key").strip()
+    param = (param or "api_key").strip()
+    if auth_scheme == "header" and not HEADER_NAME_RE.fullmatch(header):
+        return False, "That isn't a valid HTTP header name."
+    if auth_scheme == "query" and not PARAM_NAME_RE.fullmatch(param):
+        return False, "Use letters, digits, '_', '-', '.' or '~' for the parameter name."
     slug = "custom:" + re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
     if not slug or slug == "custom:":
         return False, "That name doesn't make a usable id."
@@ -364,13 +448,15 @@ def add_custom(label, base_url, key, auth_scheme, header="", param="",
     test_path = (test_path or "/").strip() or "/"
     if not test_path.startswith("/"):
         test_path = "/" + test_path
+    if " " in test_path or not NO_CTRL_RE.fullmatch(test_path):
+        return False, "The test path can't contain spaces or control characters."
     entry = {
         "custom": True,
         "label": label,
         "base_url": "",  # set below via set_key/update_config validation
         "auth_scheme": auth_scheme,
-        "header": (header or "X-Api-Key").strip(),
-        "param": (param or "api_key").strip(),
+        "header": header,
+        "param": param,
         "test_path": test_path,
         "enabled": True,
     }
@@ -415,6 +501,14 @@ def _test_url(definition, base_url, key):
     return url
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # urllib then raises HTTPError for the 3xx
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def test_connection(app):
     """Probe the app's API with the stored key. Returns (ok, message) —
     the message never contains key material."""
@@ -440,15 +534,24 @@ def test_connection(app):
     req = urllib.request.Request(url, headers=headers,
                                  method=definition.get("test_method", "GET"))
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=10) as resp:
             ok = 200 <= resp.status < 300
             msg = f"OK (HTTP {resp.status})" if ok else f"Unexpected HTTP {resp.status}"
     except urllib.error.HTTPError as e:
-        ok, msg = False, f"HTTP {e.code} — the key was rejected or the path is wrong."
+        if 300 <= e.code < 400:
+            # Never follow: urllib would resend the credential to wherever
+            # the redirect points, including another host.
+            where = urllib.parse.urlsplit(e.headers.get("Location", "") or "")
+            target = f" to {where.scheme}://{where.netloc}{where.path}" if where.netloc else ""
+            ok, msg = False, (f"HTTP {e.code} redirect{target} — not followed. "
+                              "Use the final address as the base URL.")
+        else:
+            ok, msg = False, f"HTTP {e.code} — the key was rejected or the path is wrong."
     except urllib.error.URLError as e:
         ok, msg = False, f"Could not reach {st['base_url']}: {e.reason}."
     except Exception as e:  # noqa: BLE001 - reported, never raised
         ok, msg = False, f"Connection failed: {e}."
+    msg = _redact(msg, key)
     reg = load_registry()
     entry = reg.get(app, {})
     entry["last_test"] = {"ok": ok, "at": int(time.time()), "message": msg}

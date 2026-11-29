@@ -21,17 +21,26 @@ Docker, or reaching other LAN devices such as Home Assistant over HTTP.
   (Home Assistant, Immich, Jellyfin, Nextcloud, Paperless-ngx, Audiobookshelf,
   Mealie, n8n, Syncthing, Sonarr, Radarr, Jellyseerr) or any custom HTTP API,
   each with its own on/off toggle. Keys are stored only on the device and are
-  unreadable while disabled (except via Docker access — see Security notes).
+  unreadable to Muse while disabled (except via Docker access — see Security notes).
 - **Organized web UI** — Home (status, pairing), Permissions (the Docker
   toggle with an honest Can/Can't/Privacy breakdown), and Integrations pages
   behind a burger menu; "Exit App" returns to the Umbrel dashboard.
 - **LAN reach** — the gadget shares your network, so it can call local HTTP APIs like Home Assistant.
-- **Unprivileged by default** — the daemon runs as a non-root `gadget` user; your token is stored with mode 600 on the device only.
+- **Unprivileged by default** — the daemon runs as a non-root `gadget` user; the web UI runs as a separate `museui` user, so Muse can't change its own permissions; your token is stored with mode 600 on the device only.
+- **Behind your Umbrel login** — the web UI is served through Umbrel's app proxy, so only you can open it.
 
 ## How it works
 
 - The container runs the `musegadget` daemon as an unprivileged `gadget` user
-  (the container equivalent of `install.sh --run-as gadget`).
+  (the container equivalent of `install.sh --run-as gadget`). Every command
+  Muse sends from chat runs as this user.
+- The web UI runs as a *different* unprivileged user, `museui`, and keeps its
+  settings (SDK token, Docker toggle, integration keys) in
+  `/data/control`, which `gadget` can't write. Privileged actions are
+  requests that a small root supervisor carries out; it never follows
+  symlinks or writes into directories `gadget` controls. The UI also refuses
+  requests coming from inside the container, so Muse can't flip its own
+  switches by calling the page.
 - Your SDK token is passed as an env var (`MUSEGADGET_SDK_TOKEN`) — it is
   never baked into the image or committed to git.
 - Device identity + pairing state persist in an Umbrel-managed volume.
@@ -43,9 +52,10 @@ Docker, or reaching other LAN devices such as Home Assistant over HTTP.
 - The host D-Bus socket is mounted so Bluetooth LE pairing with the Muse app
   works from inside the container, and so the one-tap Bluetooth fix can
   restart the host's bluetooth service after you confirm it.
-- A setup wizard on port 8756 backs the Umbrel dashboard tile: first run
-  asks for the SDK token (stored only on the device) and offers a
-  one-tap pairing button — no SSH needed after install.
+- A setup wizard on port 8756 (behind Umbrel's app proxy and login) backs
+  the Umbrel dashboard tile: first run asks for the SDK token (stored only on
+  the device) and offers a one-tap pairing button — no SSH needed after
+  install.
 - The entrypoint supervises the daemon: it starts once a token exists,
   restarts it on failure, and picks up token changes.
 
@@ -163,8 +173,10 @@ skipped (Android pairing fails without it).
   is skipped. (The host's Docker group GID is detected automatically —
   no need to set `DOCKER_GID`.)
 - **Pair from the terminal**:
-  `docker exec -it -u gadget $(docker ps -q -f name=musegadget) /opt/musegadget/venv/bin/musegadget pair`
-  (add `--force` to pair again).
+  `docker exec -it -u gadget $(docker ps -q -f name=musegadget_) /opt/musegadget/venv/bin/musegadget pair`
+  (add `--force` to pair again). If the token was entered in the web UI,
+  pass it in: add `-e MUSEGADGET_SDK_TOKEN="$(sudo cat ~/umbrel/app-data/lommy-muse-gadget/data/control/ui/sdk_token)"`
+  after `-u gadget`.
 
 ## Updating the SDK
 
@@ -177,20 +189,30 @@ update to installed users.
 
 - The `gadget` user is unprivileged on the host; its power comes from the
   Docker socket mount, which is effectively host-root-equivalent. This is
-  inherent to managing sibling containers — same as Portainer.
+  inherent to managing sibling containers — same as Portainer. With Docker
+  access turned off, `gadget` has no way back to it: the toggle lives in a
+  root-owned file, and the web UI that changes it runs as another user and
+  ignores requests from inside the container.
+- The web UI requires your Umbrel login (it is served through Umbrel's app
+  proxy) and rejects cross-site form posts, so another website can't drive
+  it from your browser. A saved token can't be overwritten in one step: it
+  has to be removed first.
 - The SDK token is root-only on a normal install; here it lives in
-  `token.env` (mode 600, advanced pre-seed) or in `/data/state/sdk_token`
-  (mode 600, written by the setup wizard) — both on the Umbrel host only,
-  never in the image or git. The setup page is LAN-only and the form hides
-  once a token is saved.
+  `token.env` (mode 600, advanced pre-seed) or in
+  `/data/control/ui/sdk_token` (mode 600, readable only by the web UI's
+  user) — both on the Umbrel host only, never in the image or git. The
+  daemon itself needs the token, so it is in the daemon's environment,
+  as on a normal install.
 - Pair on a trusted network: community devices have no manufacturer
   verification.
-- App-integration keys are stored in `/data/state/keys/` (mode 600)
-  and never leave the device. Turning an integration off chmods its key
-  to 000, so nothing on the device — including Muse's own commands — can
-  read it until re-enabled. Exception: full Docker access (above) can read
-  those key files regardless, since it is root-equivalent — the Docker
-  toggle is the master switch.
+- App-integration keys are stored in `/data/control/integrations/keys/`
+  and never leave the device. Each file belongs to the web UI's user with
+  group `gadget`: mode 640 while the integration is on (Muse can read it),
+  600 while it is off. Muse's commands can't read a disabled key, and can't
+  chmod or replace it, because they don't own it. (`/data/state/keys` is a
+  symlink to the same place, for older instructions.) Exception: full Docker
+  access (above) can read those key files regardless, since it is
+  root-equivalent — the Docker toggle is the master switch.
 
 ## App integrations
 
@@ -224,7 +246,11 @@ it before you rely on it. Ask Muse in chat (e.g. "list my Immich albums",
 ## Troubleshooting
 
 - **Setup page keeps showing the token form after saving**: the token was
-  rejected (it must start with `mgst_`) — copy it fresh from gadgets.muse.ai.
+  rejected (it must be `mgst_` followed by 43 characters, exactly as
+  gadgets.muse.ai shows it) — copy it fresh.
+- **"Requests from inside the gadget are not allowed"**: you (or Muse) called
+  the web UI from a shell inside the container. That's deliberate; use the
+  page from your browser.
 - **Pairing window won't open**: the daemon needs a valid token first; check
   the daemon line on the setup page.
 - **Pairing can't reach Bluetooth**: confirm `systemctl is-active bluetooth`

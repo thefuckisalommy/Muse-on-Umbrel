@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
 """Status page + first-run setup wizard for the Muse Gadget Umbrel app.
 
-Served on port 8756 for the Umbrel dashboard tile. Runs as the unprivileged
-'gadget' user.
+Served on port 8756 behind Umbrel's app proxy (so it requires the Umbrel
+login). Runs as the unprivileged 'museui' user — deliberately NOT as
+'gadget', the account Muse's shell commands run as, so Muse cannot change
+its own permissions (Docker access, integration toggles, the SDK token).
 
 - No SDK token yet: shows a setup form. Submitting stores the token in
-  /data/state/sdk_token (mode 600); the entrypoint supervisor notices within
-  seconds and starts the musegadget daemon with it.
-- Token present: shows daemon/pairing state, a "Start pairing" button that
-  runs `musegadget pair` headless (10-minute window, like the CLI), and a
-  Bluetooth MTU advisory read from the host's /etc/bluetooth, which is
-  mounted read-only at /host-bluetooth.
+  /data/control/ui/sdk_token (mode 600); the entrypoint supervisor notices
+  within seconds and starts the musegadget daemon with it.
+- Token present: shows daemon/pairing state, a "Start pairing" button
+  (the root supervisor runs `musegadget pair` as gadget for a 10-minute
+  window, like the CLI), and a Bluetooth MTU advisory read from the host's
+  /etc/bluetooth, which is mounted at /host-bluetooth.
 
-The page is LAN-only (Umbrel does not expose app ports to the internet).
-Once a token is saved the form is hidden.
+Privileged actions are requests: this process drops a file into
+/data/control/ui and the root supervisor acts on it, writing the outcome
+to /data/control/sys (root-owned, readable by this user).
+
+Requests from other processes inside this container (i.e. from Muse's
+shell commands) and cross-site browser requests are refused.
 """
 
 import html
+import ipaddress
 import json
 import os
 import re
-import subprocess
+import socket
+import struct
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -28,32 +36,39 @@ from pathlib import Path
 
 import integrations as integ
 
-STATE_DIR = Path(os.environ.get("MUSEGADGET_STATE_DIR", "/data/state"))
+CONTROL_DIR = Path(os.environ.get("MUSEGADGET_CONTROL_DIR", "/data/control"))
+UI_DIR = CONTROL_DIR / "ui"    # ours (museui, 0700): token + requests
+SYS_DIR = CONTROL_DIR / "sys"  # root's, readable by us: results + state
 PORT = int(os.environ.get("STATUS_PORT", "8756"))
-MUSEGADGET_BIN = "/opt/musegadget/venv/bin/musegadget"
-TOKEN_FILE = STATE_DIR / "sdk_token"
-PAIR_UNTIL_FILE = STATE_DIR / "pair_until"
-PAIR_PID_FILE = STATE_DIR / "pair.pid"
-PAIR_LOG_FILE = STATE_DIR / "pair.log"
+TOKEN_FILE = UI_DIR / "sdk_token"
+PAIR_REQUEST = UI_DIR / "pair.request"
+PAIR_UNTIL_FILE = SYS_DIR / "pair_until"
+PAIR_PID_FILE = SYS_DIR / "pair.pid"
+PAIR_LOG_FILE = SYS_DIR / "pair.log"
+DEVICE_FILE = SYS_DIR / "device.json"
 HOST_BT_CONF = Path("/host-bluetooth/main.conf")
-BT_FIX_REQUEST = STATE_DIR / "bt_fix.request"
-BT_FIX_RESULT = STATE_DIR / "bt_fix.result"
-BT_BACKUP = STATE_DIR / "main.conf.bak"
-BT_IPHONE_REQUEST = STATE_DIR / "bt_iphone.request"
-BT_IPHONE_RESULT = STATE_DIR / "bt_iphone.result"
+BT_FIX_REQUEST = UI_DIR / "bt_fix.request"
+BT_FIX_RESULT = SYS_DIR / "bt_fix.result"
+BT_BACKUP = SYS_DIR / "main.conf.bak"
+BT_IPHONE_REQUEST = UI_DIR / "bt_iphone.request"
+BT_IPHONE_RESULT = SYS_DIR / "bt_iphone.result"
 BT_IPHONE_DROPIN = Path("/host-systemd/bluetooth.service.d/zz-musegadget.conf")
-DOCKER_ENABLED_FILE = STATE_DIR / "docker_enabled"
-DOCKER_ACCESS_REQUEST = STATE_DIR / "docker_access.request"
-DOCKER_ACCESS_RESULT = STATE_DIR / "docker_access.result"
+DOCKER_ENABLED_FILE = SYS_DIR / "docker_enabled"
+DOCKER_ACCESS_REQUEST = UI_DIR / "docker_access.request"
+DOCKER_ACCESS_RESULT = SYS_DIR / "docker_access.result"
 PAIR_WINDOW_S = 600
 MAX_POST_BYTES = 4096
+PAGES = ("home", "permissions", "integrations", "bluetooth")
 
-TOKEN_RE = re.compile(r"^mgst_[A-Za-z0-9_\-]{8,}$")
+# Same check the SDK applies (musegadget.config): mgst_ + 43 base64url
+# characters. A looser check would let a typo through and leave the
+# daemon crash-looping on a token it rejects.
+TOKEN_RE = re.compile(r"mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
 
 
 def token_source():
     """'env' (token.env pre-seed), 'file' (setup wizard), or None."""
-    if os.environ.get("MUSEGADGET_SDK_TOKEN"):
+    if os.environ.get("MUSEGADGET_TOKEN_FROM_ENV") == "1":
         return "env"
     try:
         if TOKEN_FILE.stat().st_size > 0:
@@ -63,14 +78,13 @@ def token_source():
     return None
 
 
-def effective_token():
-    t = os.environ.get("MUSEGADGET_SDK_TOKEN", "").strip()
-    if t:
-        return t
-    try:
-        return TOKEN_FILE.read_text().strip()
-    except OSError:
-        return ""
+def write_request(path, value):
+    """Drop a request for the root supervisor (atomically, so it never
+    reads a half-written file)."""
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(value + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 def daemon_running():
@@ -113,6 +127,16 @@ def pair_log_tail(n=25):
     return lines[-n:]
 
 
+def device_info():
+    """{"mac": ..., "paired": bool} as published by the root supervisor
+    (the SDK keeps identity.json/pairing.json readable only by gadget)."""
+    try:
+        info = json.loads(DEVICE_FILE.read_text())
+        return info if isinstance(info, dict) else {}
+    except Exception:
+        return {}
+
+
 def identity_info():
     """Derive the BLE name and node ID from the stored MAC.
 
@@ -120,10 +144,7 @@ def identity_info():
     the same way the SDK does: the node id and BLE name end in the same
     six hex digits.
     """
-    try:
-        mac = json.loads((STATE_DIR / "identity.json").read_text()).get("mac", "")
-    except Exception:
-        mac = ""
+    mac = str(device_info().get("mac", ""))
     if not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac or ""):
         return None
     suffix = mac.replace(":", "")[-6:]
@@ -137,12 +158,18 @@ def mtu_status():
         text = HOST_BT_CONF.read_text()
     except OSError:
         return None
+    in_gatt = False
     for line in text.splitlines():
         s = line.strip()
         if not s or s.startswith("#") or s.startswith(";"):
             continue
+        sec = re.match(r"\[\s*(.+?)\s*\]", s)
+        if sec:
+            in_gatt = sec.group(1).upper() == "GATT"
+            continue
+        # BlueZ only honours ExchangeMTU inside [GATT].
         m = re.match(r"(?i)ExchangeMTU\s*=\s*(\d+)", s)
-        if m:
+        if in_gatt and m:
             return int(m.group(1)) <= 256
     return False
 
@@ -176,8 +203,7 @@ def request_bt_fix(action):
     try:
         if BT_FIX_REQUEST.exists():
             return  # one already pending; don't stack them
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        BT_FIX_REQUEST.write_text(action + "\n")
+        write_request(BT_FIX_REQUEST, action)
         try:
             BT_FIX_RESULT.unlink()  # clear the previous outcome
         except OSError:
@@ -215,8 +241,7 @@ def request_bt_iphone(action):
     try:
         if BT_IPHONE_REQUEST.exists():
             return  # one already pending; don't stack them
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        BT_IPHONE_REQUEST.write_text(action + "\n")
+        write_request(BT_IPHONE_REQUEST, action)
         try:
             BT_IPHONE_RESULT.unlink()  # clear the previous outcome
         except OSError:
@@ -250,8 +275,7 @@ def request_docker_toggle():
     if cur["pending"]:
         return
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        DOCKER_ACCESS_REQUEST.write_text("0\n" if cur["enabled"] else "1\n")
+        write_request(DOCKER_ACCESS_REQUEST, "0" if cur["enabled"] else "1")
         try:
             DOCKER_ACCESS_RESULT.unlink()
         except OSError:
@@ -260,45 +284,58 @@ def request_docker_toggle():
         pass
 
 
-def start_pairing(token):
-    """Open a 10-minute BLE pairing window, headless. Mirrors `musegadget pair`.
+def pair_request_pending():
+    try:
+        return PAIR_REQUEST.exists()
+    except OSError:
+        return False
 
-    The subprocess PID and its output are recorded so the page can tell a
-    live window apart from one that died on launch.
-    """
+
+def request_pairing():
+    """Ask the root supervisor to open a 10-minute BLE pairing window. It
+    runs `musegadget pair` as gadget (the SDK's state is gadget's) and
+    records the PID, deadline and output in sys/ so the page can tell a
+    live window apart from one that died on launch."""
     if pair_window_remaining() > 0 and pair_process_running():
         return  # a window is already open; don't stack them
-    args = [MUSEGADGET_BIN, "pair"]
     try:
-        if (STATE_DIR / "pairing.json").exists():
-            args.append("--force")
+        write_request(PAIR_REQUEST, "open")
     except OSError:
         pass
-    env = dict(os.environ, MUSEGADGET_SDK_TOKEN=token)
+
+
+def _peer_uid(client_ip, client_port):
+    """If the TCP client is a process inside this container, return its
+    uid, else None. The client's own socket shows up in this network
+    namespace's /proc/net/tcp{,6} only when it is local."""
     try:
-        logf = open(PAIR_LOG_FILE, "a")
-        have_log = True
-    except OSError:
-        logf = subprocess.DEVNULL
-        have_log = False
-    try:
-        proc = subprocess.Popen(
-            args,
-            stdout=logf,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
-    except OSError:
-        return
-    finally:
-        if have_log:
-            logf.close()  # the child keeps its own copy
-    try:
-        PAIR_PID_FILE.write_text(str(proc.pid))
-        PAIR_UNTIL_FILE.write_text(str(int(time.time()) + PAIR_WINDOW_S))
-    except OSError:
-        pass
+        want_ip = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return None
+    if want_ip.version == 6 and want_ip.ipv4_mapped:
+        want_ip = want_ip.ipv4_mapped
+    for table, width in (("/proc/net/tcp", 8), ("/proc/net/tcp6", 32)):
+        try:
+            lines = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 8:
+                continue
+            addr_hex, _, port_hex = parts[1].partition(":")
+            if len(addr_hex) != width or int(port_hex, 16) != client_port:
+                continue
+            # /proc/net/tcp prints each 32-bit word in host byte order.
+            raw = b"".join(struct.pack("=I", int(addr_hex[i:i + 8], 16))
+                           for i in range(0, width, 8))
+            ip = ipaddress.ip_address(socket.inet_ntop(
+                socket.AF_INET if width == 8 else socket.AF_INET6, raw))
+            if ip.version == 6 and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if ip == want_ip:
+                return int(parts[7])
+    return None
 
 
 PAGE = """<!doctype html>
@@ -376,6 +413,16 @@ pre {{ background: #222; padding: 0.8rem; border-radius: 6px; overflow-x: auto; 
 {body}
 </body></html>"""
 
+
+def js_string(value):
+    """A JS string literal that is also safe inside an HTML attribute."""
+    return html.escape(json.dumps(str(value)), quote=True)
+
+
+def safe_page(value):
+    return value if value in PAGES else "home"
+
+
 SETUP_FORM = """
 <div class="card">
 <h2>First, add your SDK token</h2>
@@ -433,6 +480,14 @@ RESET_CARD = """
 <input type="hidden" name="page" value="{page}">
 <button type="submit" class="danger">Remove saved token</button>
 </form>
+</div>
+"""
+
+ENV_TOKEN_CARD = """
+<div class="card">
+<p class="small">The SDK token comes from <code>token.env</code> in the app's
+data folder on the Umbrel host. To change or remove it, edit that file and
+restart the app.</p>
 </div>
 """
 
@@ -502,11 +557,39 @@ BT_APPLIED_LINE = """
 
 
 class Handler(BaseHTTPRequestHandler):
+    # A stalled client must not wedge this single-threaded server forever.
+    timeout = 30
+
+    def _forbidden(self):
+        """Refuse (a) processes inside this container other than root and
+        this UI — i.e. Muse's shell commands, which must not be able to
+        flip their own permissions through this page — and (b) for POSTs,
+        browser requests coming from another site (CSRF)."""
+        uid = _peer_uid(self.client_address[0], self.client_address[1])
+        if uid is not None and uid not in (0, os.getuid()):
+            return "Requests from inside the gadget are not allowed."
+        if self.command == "POST":
+            site = self.headers.get("Sec-Fetch-Site")
+            if site is not None:
+                if site not in ("same-origin", "none"):
+                    return "Cross-site request refused."
+            else:
+                origin = self.headers.get("Origin")
+                if origin is not None:
+                    allowed = {self.headers.get("Host", ""),
+                               self.headers.get("X-Forwarded-Host", "")}
+                    if urllib.parse.urlsplit(origin).netloc not in allowed - {""}:
+                        return "Cross-site request refused."
+        return None
+
     def _send(self, body, code=200):
         data = body.encode()
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
         self.end_headers()
         self.wfile.write(data)
 
@@ -528,12 +611,21 @@ class Handler(BaseHTTPRequestHandler):
             integrations_active="active" if page == "integrations" else "",
         )
 
+    @staticmethod
+    def _page_url(page):
+        page = safe_page(page)
+        return ("/bluetooth" if page == "bluetooth"
+                else "/" if page == "home" else "/?page=" + page)
+
     def _redirect_page(self, form):
-        page = form.get("page", "home")
-        if page not in ("home", "permissions", "integrations", "bluetooth"):
-            page = "home"
-        return self._redirect("/bluetooth" if page == "bluetooth"
-                              else "/" if page == "home" else "/?page=" + page)
+        return self._redirect(self._page_url(form.get("page", "home")))
+
+    def _error_page(self, form, msg, code=400):
+        page = safe_page(form.get("page", "home"))
+        return self._send(
+            self._render(f'<div class="card"><p class="no">{html.escape(msg)}</p>'
+                         f'<p><a href="{self._page_url(page)}">Back</a></p></div>',
+                         head_extra="", page=page), code)
 
     def _read_post(self):
         try:
@@ -686,13 +778,13 @@ class Handler(BaseHTTPRequestHandler):
 <input type="hidden" name="app" value="{app}">
 <button type="submit">Test connection</button></form>''')
                 block.append(f''' <form method="post" action="/integrations/remove" style="display:inline"
-onsubmit="return confirm('Remove the saved {html.escape(st["label"])} key? Muse will lose API access to it.')">
+onsubmit="return confirm({js_string("Remove the saved " + st["label"] + " key? Muse will lose API access to it.")})">
 <input type="hidden" name="page" value="{page}">
 <input type="hidden" name="app" value="{app}">
 <button type="submit" class="danger">Remove</button></form>''')
             block.append(f'<p class="small">{html.escape(st["key_help"])}</p></details>')
             parts.append("\n".join(block))
-        parts.append('''<details class="app"><summary>Add a custom integration</summary>
+        parts.append(f'''<details class="app"><summary>Add a custom integration</summary>
 <p class="small">For any other app or service with an HTTP API: give it a name,
 tell Muse how to authenticate, and it appears above with the same toggle,
 test and remove controls.</p>
@@ -777,6 +869,9 @@ test and remove controls.</p>
             head_extra=head_extra, page="bluetooth"))
 
     def do_GET(self):
+        refused = self._forbidden()
+        if refused:
+            return self._send(f"<h1>{html.escape(refused)}</h1>", 403)
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/bluetooth":
             return self._bluetooth_confirm_page()
@@ -789,17 +884,19 @@ test and remove controls.</p>
         if token_source() is None:
             return self._send(self._render(SETUP_FORM.format(error=""),
                                            head_extra="", page=page))
-        try:
-            paired = (STATE_DIR / "pairing.json").exists()
-        except OSError:
-            paired = False
+        paired = bool(device_info().get("paired"))
         ident = identity_info() or {}
         ble_name = ident.get("ble_name", "—")
         node_id = ident.get("node_id", "—")
 
         remaining = pair_window_remaining()
         proc_alive = pair_process_running()
-        if remaining > 0 and proc_alive:
+        pair_refresh = False
+        if pair_request_pending():
+            pair_refresh = True
+            pair_section = ("<p><b class=\"warn\">Opening the pairing window&hellip;</b> "
+                            "this page refreshes automatically.</p>")
+        elif remaining > 0 and proc_alive:
             until = time.strftime("%H:%M", time.localtime(time.time() + remaining))
             pair_section = (
                 "<p><b class=\"ok\">Pairing is open until %s.</b></p>"
@@ -836,6 +933,8 @@ test and remove controls.</p>
         docker_html, docker_pending = self._docker_html(page)
         if docker_pending:
             head_extra = '<meta http-equiv="refresh" content="5">'
+        if pair_refresh and page == "home":
+            head_extra = '<meta http-equiv="refresh" content="3">'
 
         running = daemon_running()
         status_card = STATUS_CARD.format(
@@ -856,27 +955,35 @@ test and remove controls.</p>
         else:
             body = (bt_banner + status_card
                     + PAIR_CARD.format(pair_section=pair_section)
-                    + RESET_CARD.format(page=page))
+                    + (ENV_TOKEN_CARD if token_source() == "env"
+                       else RESET_CARD.format(page=page)))
         self._send(self._render(body, head_extra=head_extra, page=page))
 
     def do_POST(self):
+        refused = self._forbidden()
+        if refused:
+            return self._send(f"<h1>{html.escape(refused)}</h1>", 403)
         form = self._read_post()
         if self.path == "/setup":
+            if token_source() is not None:
+                # Replacing a working token must be a deliberate two-step
+                # action (Remove saved token first), never a single POST.
+                return self._error_page(form, "A token is already saved. Remove it "
+                                        "first if you want to replace it.", 409)
             token = form.get("token", "").strip()
-            if not TOKEN_RE.match(token):
-                err = '<p class="no">That doesn\'t look like a token — it should start with <code>mgst_</code>.</p>'
+            if not TOKEN_RE.fullmatch(token):
+                err = ('<p class="no">That doesn\'t look like a token — it should start '
+                       'with <code>mgst_</code> followed by 43 characters. Copy it '
+                       'again from gadgets.muse.ai.</p>')
                 return self._send(self._render(SETUP_FORM.format(error=err), page="home"), 400)
             try:
-                STATE_DIR.mkdir(parents=True, exist_ok=True)
-                TOKEN_FILE.write_text(token + "\n")
-                os.chmod(TOKEN_FILE, 0o600)
+                write_request(TOKEN_FILE, token)
             except OSError:
                 return self._send("<h1>Could not save the token.</h1>", 500)
             return self._redirect_page(form)
         if self.path == "/pair":
-            token = effective_token()
-            if token:
-                start_pairing(token)
+            if token_source() is not None:
+                request_pairing()
             return self._redirect_page(form)
         if self.path == "/bluetooth/apply":
             request_bt_fix("apply")
@@ -895,9 +1002,11 @@ test and remove controls.</p>
             return self._redirect_page(form)
         if self.path == "/integrations/set":
             app = form.get("app", "")
-            if integ.definition_for(app):
+            definition = integ.definition_for(app)
+            if definition:
                 key = form.get("key", "").strip()
-                if not key and integ.app_state(app)["has_key"]:
+                if definition.get("auth") == "none" or (
+                        not key and integ.app_state(app)["has_key"]):
                     # key left blank: keep the saved one, update URL/username only
                     ok, msg = integ.update_config(app, form.get("base_url", ""),
                                                   form.get("username", ""))
@@ -905,11 +1014,7 @@ test and remove controls.</p>
                     ok, msg = integ.set_key(app, form.get("base_url", ""),
                                             key, form.get("username", ""))
                 if not ok:
-                    back = "/" if form.get("page", "home") == "home" else "/?page=" + form.get("page", "home")
-                    return self._send(
-                        self._render(f'<div class="card"><p class="no">{html.escape(msg)}</p>'
-                                     f'<p><a href="{back}">Back</a></p></div>',
-                                     head_extra="", page=form.get("page", "home")), 400)
+                    return self._error_page(form, msg)
             return self._redirect_page(form)
         if self.path == "/integrations/toggle":
             app = form.get("app", "")
@@ -933,11 +1038,7 @@ test and remove controls.</p>
                 form.get("auth_scheme", "bearer"), form.get("header", ""),
                 form.get("param", ""), form.get("username", ""), form.get("test_path", "/"))
             if not ok:
-                back = "/" if form.get("page", "home") == "home" else "/?page=" + form.get("page", "home")
-                return self._send(
-                    self._render(f'<div class="card"><p class="no">{html.escape(msg)}</p>'
-                                 f'<p><a href="{back}">Back</a></p></div>',
-                                 head_extra="", page=form.get("page", "home")), 400)
+                return self._error_page(form, msg)
             return self._redirect_page(form)
         if self.path == "/reset-token":
             try:
@@ -952,4 +1053,6 @@ test and remove controls.</p>
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
+    integ.reconcile_permissions()
     HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

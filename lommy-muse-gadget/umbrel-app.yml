@@ -2,7 +2,7 @@ manifestVersion: 1
 id: lommy-muse-gadget
 name: Muse Gadget
 category: developer
-version: "0.1.0-16"
+version: "0.1.0-17"
 tagline: Connect your Muse agent to Umbrel
 icon: https://raw.githubusercontent.com/thefuckisalommy/Muse-on-Umbrel/main/lommy-muse-gadget/icon.svg
 gallery: []
@@ -24,7 +24,11 @@ support: https://github.com/thefuckisalommy/muse-on-umbrel/issues
 port: 8756
 path: ""
 releaseNotes: >-
-  The Home status card now shows the full Bluetooth setup state: Android MTU
-  fix and iPhone fix each get their own status line, so it's clear at a glance
-  whether you're good to go. (Also: Bluetooth is now a burger-menu item.)
-  Pinned to muse-gadget-sdk commit b139b45.
+  Security update. The web UI now sits behind your Umbrel login and runs as
+  its own user, separate from the account Muse's commands use, so Muse can no
+  longer turn its own Docker access or integration keys back on. Fixes a way
+  for that account to gain root on the host through the Bluetooth fix files.
+  Settings move to a new data/control folder automatically. Also fixes the
+  token.env pre-seed (it was ignored), validates SDK tokens exactly like the
+  SDK does, stops the daemon from restart-looping on a bad token, and fixes
+  several web UI bugs. Pinned to muse-gadget-sdk commit b139b45.

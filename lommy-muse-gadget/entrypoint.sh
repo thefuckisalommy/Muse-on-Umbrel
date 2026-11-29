@@ -1,155 +1,267 @@
 #!/bin/bash
 # Entrypoint for the Muse Gadget Umbrel app.
 #
-# Runs as root only long enough to wire up permissions, then supervises:
-#   - the status/setup page (always)
-#   - the musegadget daemon (once an SDK token exists — entered in the
-#     app's web UI, or pre-seeded via token.env)
-# The daemon itself always runs as the unprivileged 'gadget' user: the
-# container equivalent of `bash install.sh --run-as gadget`.
+# Runs as root and supervises:
+#   - the web UI (status.py) as the unprivileged 'museui' user (always)
+#   - the musegadget daemon as the unprivileged 'gadget' user, once an SDK
+#     token exists (entered in the web UI, or pre-seeded via token.env)
+#   - `musegadget pair`, as 'gadget', when the web UI asks for a window
+#
+# The daemon runs every shell command Muse sends from chat, so 'gadget' must
+# not be able to change its own permissions. The web UI therefore runs as a
+# separate user and keeps its settings in /data/control, which gadget cannot
+# write; this root loop only ever *reads* what the UI writes, through
+# rootctl.py's no-symlink reader. See rootctl.py for the directory layout.
 set -euo pipefail
 
-# The host's docker group GID varies between installs (997 is only the common
-# default). Detect it from the socket itself — a wrong hardcoded GID silently
-# leaves the gadget user without Docker access, which breaks sibling-container
-# management entirely.
-DOCKER_GID="$(stat -c %g /var/run/docker.sock 2>/dev/null || echo "${DOCKER_GID:-997}")"
-TOKEN_FILE="/data/state/sdk_token"
-DOCKER_ENABLED_FILE="/data/state/docker_enabled"
-DOCKER_ACCESS_REQUEST="/data/state/docker_access.request"
-DOCKER_ACCESS_RESULT="/data/state/docker_access.result"
+STATE=/data/state
+CONTROL=/data/control
+UI="$CONTROL/ui"
+SYS="$CONTROL/sys"
+TOKEN_FILE="$UI/sdk_token"
+DOCKER_ENABLED_FILE="$SYS/docker_enabled"
+MUSEGADGET_BIN=/opt/musegadget/venv/bin/musegadget
+RC=(python3 /opt/musegadget/rootctl.py)
+PAIR_WINDOW_S=600
+LOOP_S=3
 
-# Give the gadget user access to the host's Docker socket so it can manage
-# sibling Umbrel app containers — unless the user turned that off in the
-# web UI. (Same privilege tradeoff as the host install, declared here
-# instead of via --run-as on a sudo-capable account.)
-if getent group "$DOCKER_GID" >/dev/null 2>&1; then
+# token.env (advanced pre-seed) sets MUSE_GADGET_TOKEN; accept the SDK's own
+# variable name too. Only the daemon and pairing ever get it.
+ENV_TOKEN="$(printf '%s' "${MUSEGADGET_SDK_TOKEN:-${MUSE_GADGET_TOKEN:-}}" | tr -d ' \t\r\n')"
+unset MUSEGADGET_SDK_TOKEN MUSE_GADGET_TOKEN
+
+# Run a command as gadget/museui. setpriv execs in place (no lingering su
+# parent), so $! is the real process and signals reach it. --init-groups
+# re-reads /etc/group, which is how the Docker toggle takes effect.
+AS_GADGET=(env HOME=/home/gadget USER=gadget LOGNAME=gadget
+           setpriv --reuid=gadget --regid=gadget --init-groups --no-new-privs --)
+AS_MUSEUI=(env HOME=/nonexistent USER=museui LOGNAME=museui
+           setpriv --reuid=museui --regid=museui --init-groups --no-new-privs --)
+
+# -- Docker group ---------------------------------------------------------------
+# The host's docker group GID varies between installs (997 is only the common
+# default). Detect it from the socket itself.
+DOCKER_GID="$(stat -c %g /var/run/docker.sock 2>/dev/null || echo "${DOCKER_GID:-997}")"
+if [ "$DOCKER_GID" = "0" ] || [ "$DOCKER_GID" = "$(id -g museui)" ] \
+        || [ "$DOCKER_GID" = "$(id -g gadget)" ]; then
+    # Never grant Docker access by adding gadget to root's or museui's group.
+    DOCKER_GROUP=""
+    echo "Docker socket group is $DOCKER_GID; not granting Docker access through it." >&2
+elif getent group "$DOCKER_GID" >/dev/null 2>&1; then
     DOCKER_GROUP="$(getent group "$DOCKER_GID" | cut -d: -f1)"
 else
     groupadd -o -g "$DOCKER_GID" dockerhost
     DOCKER_GROUP="dockerhost"
 fi
 
-# User toggle for Docker access (web UI writes "1"/"0", default 1).
-docker_enabled() { [ "$(tr -d ' \t\r\n' < "$DOCKER_ENABLED_FILE" 2>/dev/null || echo 1)" = "1" ]; }
+# User toggle for Docker access (root-owned flag in sys/, default on).
+docker_enabled() { [ "$({ tr -d ' \t\r\n' < "$DOCKER_ENABLED_FILE"; } 2>/dev/null || echo 1)" != "0" ]; }
 
 apply_docker_group() {
-    # Group membership is per-process: callers restart the gadget's
-    # processes afterwards so the change takes effect immediately.
+    [ -n "$DOCKER_GROUP" ] || return 0
     if docker_enabled; then
         usermod -aG "$DOCKER_GROUP" gadget || true
     else
         gpasswd -d gadget "$DOCKER_GROUP" >/dev/null 2>&1 || true
     fi
 }
+
+# Root-owned, museui-readable file in sys/. Nobody else can write to sys/,
+# so plain redirection is safe here (and only here).
+sys_write() {
+    local tmp="$SYS/.$1.$$"
+    printf '%s\n' "$2" > "$tmp"
+    chgrp museui "$tmp"
+    chmod 0640 "$tmp"
+    mv -f "$tmp" "$SYS/$1"
+}
+
+# -- Layout + migration ---------------------------------------------------------
+mkdir -p "$STATE"
+chown gadget:gadget "$STATE"
+chmod 700 "$STATE"
+"${RC[@]}" setup
+"${RC[@]}" migrate || echo "migration of old settings failed; continuing" >&2
 apply_docker_group
 
-# Persisted device identity + pairing state.
-mkdir -p /data/state
-chown gadget:gadget /data/state
-chmod 700 /data/state
+# -- Process bookkeeping --------------------------------------------------------
+ui_pid=""
+daemon_pid=""
+daemon_started_at=0
+daemon_fails=0
+next_daemon_start=0
+pair_pid=""
+token_used=""
+token_sig="unset"
+token_cached=""
+warned_no_token=""
+device_sig="unset"
 
-# Status + first-run setup page (background, as gadget; supervised below).
-start_status_page() {
-    su -s /bin/bash gadget -c 'exec python3 /opt/musegadget/status.py >>/tmp/musegadget-status.log 2>&1' &
-    echo "status/setup page on :8756"
+start_ui() {
+    # The UI never sees the SDK token; it only needs to know where it came from.
+    MUSEGADGET_TOKEN_FROM_ENV="$([ -n "$ENV_TOKEN" ] && echo 1 || echo 0)" \
+        "${AS_MUSEUI[@]}" python3 /opt/musegadget/status.py &
+    ui_pid=$!
+    echo "web UI on :8756 (pid $ui_pid)"
 }
-start_status_page
 
-stop_gadget_processes() {
-    pkill -f "musegadget/status.py" 2>/dev/null || true
+# Stop a process politely, then forcefully after $2 seconds.
+stop_pid() {
+    local pid="$1" grace="${2:-20}" i
+    { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    for ((i = 0; i < grace * 2; i++)); do
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 0.5
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+}
+
+stop_daemon() {
+    # Wait for the old daemon to exit so two never run at once (they would
+    # fight over the local socket and the Muse connection).
+    stop_pid "$daemon_pid" 20
+    daemon_pid=""
+}
+
+start_daemon() {
+    MUSEGADGET_SDK_TOKEN="$1" "${AS_GADGET[@]}" "$MUSEGADGET_BIN" run &
+    daemon_pid=$!
+    daemon_started_at=$SECONDS
+    echo "musegadget daemon started (pid $daemon_pid)"
+}
+
+pair_alive() { [ -n "$pair_pid" ] && kill -0 "$pair_pid" 2>/dev/null; }
+
+start_pairing() {
+    local token="$1" args=(pair --timeout "$PAIR_WINDOW_S")
+    if pair_alive; then return 0; fi  # a window is already open
+    if [ -e "$STATE/pairing.json" ]; then args+=(--force); fi
+    : > "$SYS/pair.log"  # fresh log per window (it used to grow forever)
+    chgrp museui "$SYS/pair.log"
+    chmod 0640 "$SYS/pair.log"
+    MUSEGADGET_SDK_TOKEN="$token" "${AS_GADGET[@]}" "$MUSEGADGET_BIN" "${args[@]}" \
+        >>"$SYS/pair.log" 2>&1 &
+    pair_pid=$!
+    sys_write pair.pid "$pair_pid"
+    sys_write pair_until "$(( $(date +%s) + PAIR_WINDOW_S ))"
+    echo "pairing window opened (pid $pair_pid)"
+}
+
+shutdown() {
+    stop_pid "$pair_pid" 5
     stop_daemon
+    stop_pid "$ui_pid" 5
+    exit 0
+}
+trap shutdown TERM INT
+
+# Token precedence: environment (token.env pre-seed) beats the web UI.
+# ui/ belongs to museui, so the file is read through rootctl (no symlinks),
+# and only re-read when it changes.
+get_token() {
+    if [ -n "$ENV_TOKEN" ]; then
+        printf '%s' "$ENV_TOKEN"
+        return 0
+    fi
+    local sig
+    sig="$(stat -c '%i %Y %s' "$TOKEN_FILE" 2>/dev/null || true)"
+    if [ "$sig" != "$token_sig" ]; then
+        token_sig="$sig"
+        token_cached="$("${RC[@]}" read-token 2>/dev/null)" || token_cached=""
+    fi
+    [ -n "$token_cached" ] || return 1
+    printf '%s' "$token_cached"
 }
 
-# Docker-access toggle requested from the web UI. Runs as root: updates
-# the flag, fixes group membership, and restarts the gadget's processes so
-# the new membership takes effect right away (the daemon reconnects).
-apply_docker_toggle_request() {
-    [ -f "$DOCKER_ACCESS_REQUEST" ] || return 0
-    want="$(tr -d ' \t\r\n' < "$DOCKER_ACCESS_REQUEST" 2>/dev/null || echo 1)"
-    case "$want" in 1|on|true|yes) want=1;; *) want=0;; esac
-    echo "$want" > "$DOCKER_ENABLED_FILE"
-    chown gadget:gadget "$DOCKER_ENABLED_FILE" 2>/dev/null || true
+# Docker-access toggle requested from the web UI: update the flag, fix
+# group membership and restart the daemon so the change applies at once.
+handle_docker_request() {
+    [ -e "$UI/docker_access.request" ] || return 0
+    local want msg
+    want="$("${RC[@]}" take-request docker_access)" || return 0
+    case "$want" in 1|on|true|yes) want=1 ;; *) want=0 ;; esac
+    sys_write docker_enabled "$want"
     apply_docker_group
-    pkill -f "musegadget/status.py" 2>/dev/null || true
-    stop_daemon
-    sleep 1
-    start_status_page
+    stop_daemon  # the main loop restarts it with the new groups
+    next_daemon_start=0
     if [ "$want" = "1" ]; then
         msg="Docker access enabled — Muse can list, inspect and restart your other Umbrel apps."
     else
         msg="Docker access disabled — Muse can no longer reach the Docker socket."
     fi
-    printf '{"ok":true,"enabled":"%s","message":"%s"}\n' "$want" "$msg" > "$DOCKER_ACCESS_RESULT"
-    chown gadget:gadget "$DOCKER_ACCESS_RESULT" 2>/dev/null || true
-    rm -f "$DOCKER_ACCESS_REQUEST"
+    "${RC[@]}" result docker_access "$want" true "$msg"
 }
 
-# One-tap host Bluetooth fixes, requested from the setup page. The page
-# runs as the unprivileged gadget user and cannot write the host's
-# /etc/bluetooth or /etc/systemd itself; it drops a request file and this
-# root loop applies (or reverts) it via /opt/musegadget/bt_fix.py — the MTU
-# fix backs up the original config first, the iPhone fix uses an additive
-# systemd drop-in that is simply removed on restore.
-apply_bt_fix_request() {
-    if [ -f /data/state/bt_fix.request ]; then
-        python3 /opt/musegadget/bt_fix.py || true
-    fi
-    if [ -f /data/state/bt_iphone.request ]; then
+handle_bt_requests() {
+    if [ -e "$UI/bt_fix.request" ] || [ -e "$UI/bt_iphone.request" ]; then
         python3 /opt/musegadget/bt_fix.py || true
     fi
 }
 
-daemon_pid=""
-token_used=""
-warned_no_token=""
-
-# Token precedence: environment (token.env pre-seed) beats the setup wizard.
-get_token() {
-    if [ -n "${MUSEGADGET_SDK_TOKEN:-}" ]; then
-        printf '%s' "${MUSEGADGET_SDK_TOKEN}"
-        return 0
+handle_pair_request() {
+    [ -e "$UI/pair.request" ] || return 0
+    "${RC[@]}" take-request pair >/dev/null || return 0
+    local token
+    if token="$(get_token)"; then
+        start_pairing "$token"
     fi
-    if [ -s "$TOKEN_FILE" ]; then
-        tr -d ' \t\r\n' < "$TOKEN_FILE"
-        return 0
-    fi
-    return 1
 }
 
-stop_daemon() {
-    if [ -n "${daemon_pid:-}" ] && kill -0 "$daemon_pid" 2>/dev/null; then
-        kill "$daemon_pid" 2>/dev/null || true
+# Publish identity/paired state for the UI when the SDK's files change.
+sync_device_info() {
+    local sig
+    sig="$(stat -c '%i %Y %s' "$STATE/identity.json" "$STATE/pairing.json" 2>/dev/null || true)"
+    if [ "$sig" != "$device_sig" ]; then
+        device_sig="$sig"
+        "${RC[@]}" sync-device || true
     fi
-    daemon_pid=""
 }
 
-trap 'stop_gadget_processes; exit 0' TERM INT
+start_ui
 
 while true; do
-    apply_bt_fix_request
-    apply_docker_toggle_request
-    # Supervise the status page too (it is restarted after Docker toggles).
-    if ! pgrep -f "musegadget/status.py" >/dev/null 2>&1; then
-        start_status_page
+    handle_bt_requests
+    handle_docker_request
+    handle_pair_request
+    sync_device_info
+
+    if [ -z "$ui_pid" ] || ! kill -0 "$ui_pid" 2>/dev/null; then
+        start_ui
     fi
+
     if token="$(get_token)"; then
         warned_no_token=""
-        if [ "$token" != "${token_used:-}" ]; then
+        if [ "$token" != "$token_used" ]; then
             # Token is new or changed: (re)start the daemon with it.
             # (The token itself is never logged.)
             stop_daemon
             token_used="$token"
+            daemon_fails=0
+            next_daemon_start=0
         fi
-        if [ -z "${daemon_pid:-}" ] || ! kill -0 "$daemon_pid" 2>/dev/null; then
-            MUSEGADGET_SDK_TOKEN="$token" \
-                su -s /bin/bash gadget -c 'exec /opt/musegadget/venv/bin/musegadget run' &
-            daemon_pid=$!
-            echo "musegadget daemon started (pid $daemon_pid)"
+        if [ -n "$daemon_pid" ] && ! kill -0 "$daemon_pid" 2>/dev/null; then
+            # The daemon exited on its own. Back off if it keeps dying fast
+            # (e.g. a rejected token) instead of restarting every few seconds.
+            if (( SECONDS - daemon_started_at < 60 )); then
+                daemon_fails=$((daemon_fails + 1))
+            else
+                daemon_fails=0
+            fi
+            delay=0
+            if (( daemon_fails > 0 )); then
+                delay=$(( 5 << (daemon_fails > 6 ? 6 : daemon_fails - 1) ))
+                if (( delay > 300 )); then delay=300; fi
+            fi
+            next_daemon_start=$((SECONDS + delay))
+            echo "musegadget daemon exited; restarting in ${delay}s" >&2
+            daemon_pid=""
+        fi
+        if [ -z "$daemon_pid" ] && (( SECONDS >= next_daemon_start )); then
+            start_daemon "$token"
         fi
     else
-        # No token: stop any stale daemon; the setup page (port 8756)
-        # collects the token.
+        # No token: stop any stale daemon; the web UI collects the token.
         stop_daemon
         token_used=""
         if [ -z "$warned_no_token" ]; then
@@ -158,6 +270,6 @@ while true; do
         fi
     fi
     # sleep in background so SIGTERM/SIGINT interrupts promptly via the trap
-    sleep 15 &
-    wait $!
+    sleep "$LOOP_S" &
+    wait $! || true
 done
