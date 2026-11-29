@@ -7,9 +7,10 @@ tagline: Connect your Muse agent to Umbrel
 icon: https://raw.githubusercontent.com/thefuckisalommy/Muse-on-Umbrel/main/lommy-muse-gadget/icon.svg
 gallery: []
 description: >-
-  Packages Meta's open-source Muse Gadgets Linux Device SDK as an Umbrel app
-  (Raspberry Pi only — arm64 image, and pairing needs the Pi's onboard
-  Bluetooth LE).
+  Packages Meta's open-source Muse Gadgets Linux Device SDK as an Umbrel app.
+  Runs on any Umbrel — Raspberry Pi, Umbrel Home, or Umbrel on an x86 PC or
+  VM. Pairing uses Bluetooth LE, so the machine needs a Bluetooth adapter:
+  Raspberry Pis have one built in, and elsewhere a USB adapter works.
   Pair it once with the Muse app on your phone, and Muse can run shell commands,
   read and write files, and report device health on your Umbrel — for example
   managing your other Umbrel apps through Docker, or reaching other devices on
@@ -31,4 +32,6 @@ releaseNotes: >-
   Settings move to a new data/control folder automatically. Also fixes the
   token.env pre-seed (it was ignored), validates SDK tokens exactly like the
   SDK does, stops the daemon from restart-looping on a bad token, and fixes
-  several web UI bugs. Pinned to muse-gadget-sdk commit b139b45.
+  several web UI bugs. Now runs on every Umbrel, not just Raspberry Pi:
+  the image is built for x86 too, and the app tells you if Bluetooth is
+  missing. Pinned to muse-gadget-sdk commit b139b45.

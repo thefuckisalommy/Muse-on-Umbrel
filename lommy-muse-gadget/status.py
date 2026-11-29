@@ -151,11 +151,49 @@ def identity_info():
     return {"ble_name": "MuseGadget" + suffix.upper(), "node_id": "homelink-" + suffix}
 
 
+_BT_CACHE = {"at": 0.0, "value": None}
+
+
+def bt_hardware_status():
+    """What the host offers for Bluetooth LE pairing, on any Umbrel
+    (Raspberry Pi, Umbrel Home, x86 mini PC, VM):
+
+    {"adapters": [...] or None (unknown), "bluez": True/False/None}
+
+    Adapters come from /sys/class/bluetooth, which is not namespaced, so
+    the container sees the host's. BlueZ is "running" when bluetoothd owns
+    org.bluez on the host's system bus. Cached for a few seconds."""
+    now = time.monotonic()
+    if _BT_CACHE["value"] is not None and now - _BT_CACHE["at"] < 10:
+        return _BT_CACHE["value"]
+    try:
+        adapters = sorted(n for n in os.listdir("/sys/class/bluetooth")
+                          if re.fullmatch(r"hci\d+", n))
+    except FileNotFoundError:
+        # The kernel creates this class only once a Bluetooth controller
+        # (or the bluetooth module) is present.
+        adapters = [] if os.path.isdir("/sys/class") else None
+    except OSError:
+        adapters = None
+    try:
+        import dbus
+
+        bluez = bool(dbus.SystemBus().name_has_owner("org.bluez"))
+    except Exception:  # noqa: BLE001 - no bus / no bindings: unknown
+        bluez = None
+    value = {"adapters": adapters, "bluez": bluez}
+    _BT_CACHE.update(at=now, value=value)
+    return value
+
+
 def mtu_status():
     """None = host bluetooth config not visible, True = MTU capped at 256,
     False = not capped (Android pairing will fail)."""
     try:
         text = HOST_BT_CONF.read_text()
+    except FileNotFoundError:
+        # Some hosts ship BlueZ without a main.conf; the fix creates one.
+        return False if HOST_BT_CONF.parent.is_dir() else None
     except OSError:
         return None
     in_gatt = False
@@ -491,6 +529,37 @@ restart the app.</p>
 </div>
 """
 
+BT_NO_ADAPTER_BANNER = """
+<div class="card alert">
+<h2>&#9888; No Bluetooth adapter found</h2>
+<p>The Muse app pairs with this gadget over <b>Bluetooth LE</b>, and this
+Umbrel doesn't have a Bluetooth adapter the system can see. Raspberry Pis
+have one built in; many mini PCs, servers and virtual machines don't.</p>
+<ul>
+<li>Plug in a <b>USB Bluetooth adapter</b> (Bluetooth 4.0 or later, any
+adapter Linux supports) and reload this page.</li>
+<li>Running Umbrel in a VM? Pass the host's Bluetooth adapter (or a USB
+one) through to the VM.</li>
+</ul>
+<p class="small">Everything else in the app works without Bluetooth; it is
+only needed once, to pair.</p>
+</div>
+"""
+
+BT_NO_BLUEZ_BANNER = """
+<div class="card alert">
+<h2>&#9888; The host's Bluetooth service isn't running</h2>
+<p>A Bluetooth adapter is present ({adapters}), but BlueZ &mdash; the
+Linux Bluetooth service this app pairs through &mdash; isn't running on the
+Umbrel host. On the host (via SSH):</p>
+<pre>sudo systemctl enable --now bluetooth</pre>
+<p class="small">If that reports that <code>bluetooth.service</code> doesn't
+exist, BlueZ isn't installed on this host. On Umbrel installed on top of
+Debian or Ubuntu: <code>sudo apt install bluez</code>, then run the command
+above.</p>
+</div>
+"""
+
 BT_BANNER = """
 <div class="card alert">
 <h2>&#9888; Pairing will not work yet</h2>
@@ -645,9 +714,24 @@ class Handler(BaseHTTPRequestHandler):
         setup is complete."""
         mtu = mtu_status()
         bt = bt_fix_state()
+        hw = bt_hardware_status()
         head_extra = ""
         banner = ""
         line = ""
+
+        adapters = hw["adapters"]
+        if adapters == []:
+            hw_banner = BT_NO_ADAPTER_BANNER
+            hw_line = '<p>Bluetooth adapter: <b class="no">none found</b></p>'
+        elif adapters and hw["bluez"] is False:
+            hw_banner = BT_NO_BLUEZ_BANNER.format(adapters=html.escape(", ".join(adapters)))
+            hw_line = ('<p>Bluetooth: <b class="no">service not running</b> '
+                       '<span class="small">(adapter %s)</span></p>'
+                       % html.escape(", ".join(adapters)))
+        else:
+            hw_banner = ""
+            hw_line = ('<p>Bluetooth adapter: <b class="ok">%s &#10003;</b></p>'
+                       % html.escape(", ".join(adapters)) if adapters else "")
 
         # iPhone fix status line: always shown so the status card reflects
         # the full Bluetooth setup state, not just the MTU fix.
@@ -695,7 +779,12 @@ class Handler(BaseHTTPRequestHandler):
                 line = ('<p class="small">Host Bluetooth MTU: '
                         '<b class="ok">256 &#10003;</b> (set manually on the host)</p>'
                         + iphone_line)
-        return head_extra, banner, line
+        else:
+            line = iphone_line
+        if hw_banner:
+            # No adapter / no BlueZ comes first: the MTU tweak can't help yet.
+            banner = hw_banner + ("" if bt["pending"] else result_card())
+        return head_extra, banner, hw_line + line
 
     def _docker_html(self, page="home"):
         """Toggle card for Docker access. Returns (html, wants_refresh)."""
@@ -712,7 +801,7 @@ class Handler(BaseHTTPRequestHandler):
             'remove Umbrel apps; launch new containers. Inspecting a container reveals its '
             'configuration and environment variables &mdash; where apps keep secrets like '
             'API keys and database passwords. A privileged container is effectively full '
-            'access to the Pi itself.</p>'
+            'access to the Umbrel host itself.</p>'
             '<p class="small"><b>Can&apos;t:</b> anything needing you in person &mdash; '
             'entering passwords, tapping 2FA approvals on your phone &mdash; or reach into '
             'your other devices like your phone or laptop. Muse only acts when you ask it '

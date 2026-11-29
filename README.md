@@ -7,9 +7,15 @@ phone, and Muse can run shell commands, read/write files, and report device
 health on your Umbrel from chat — e.g. managing your other Umbrel apps through
 Docker, or reaching other LAN devices such as Home Assistant over HTTP.
 
-> **Raspberry Pi only.** The prebuilt image is arm64, so this app runs on
-> umbrelOS on a Pi (3B+, 4, 5, Zero 2 W) — not on x86 Umbrel installs.
-> Pairing also needs the Pi's onboard Bluetooth LE.
+> **Runs on any Umbrel** — Raspberry Pi (3B+, 4, 5, Zero 2 W), Umbrel Home,
+> or Umbrel on an x86 PC or virtual machine. The image is built for both
+> arm64 and amd64.
+>
+> **Bluetooth LE is needed once, to pair.** Raspberry Pis have it built in.
+> On a mini PC, server or VM without Bluetooth, plug in a USB Bluetooth
+> adapter (Bluetooth 4.0 or later) — or pass one through to the VM. The web
+> UI tells you if no adapter is found or the host's Bluetooth service isn't
+> running.
 
 ## Features
 
@@ -61,8 +67,8 @@ Docker, or reaching other LAN devices such as Home Assistant over HTTP.
 
 ## Setup
 
-The image is prebuilt for arm64 by GitHub Actions on every push — there is
-nothing to build. After installing, open the app's web UI: it walks you
+The image is prebuilt for arm64 and amd64 by GitHub Actions on every push —
+there is nothing to build, and Docker pulls the right one for your machine. After installing, open the app's web UI: it walks you
 through the SDK token and pairing, including the Bluetooth fix below.
 
 ### 1. Host Bluetooth prep
@@ -240,7 +246,7 @@ and set a test path. It gets the same toggle, test and remove controls.
 
 Enter the app's LAN base URL and paste the key; **Test connection** verifies
 it before you rely on it. Ask Muse in chat (e.g. "list my Immich albums",
-"turn off the living room lights") and it calls the app's API from the Pi.
+"turn off the living room lights") and it calls the app's API from your Umbrel.
 `INTEGRATIONS.md` (in the app folder) documents the endpoints for contributors.
 
 ## Troubleshooting
@@ -253,8 +259,14 @@ it before you rely on it. Ask Muse in chat (e.g. "list my Immich albums",
   page from your browser.
 - **Pairing window won't open**: the daemon needs a valid token first; check
   the daemon line on the setup page.
+- **"No Bluetooth adapter found"**: the machine has no Bluetooth the host
+  can see (common on x86 mini PCs, servers and VMs). Plug in a USB Bluetooth
+  LE adapter, or pass one through to the VM, then reload the page.
+  `ls /sys/class/bluetooth` on the host should list `hci0`.
 - **Pairing can't reach Bluetooth**: confirm `systemctl is-active bluetooth`
-  on the host and that `/run/dbus/system_bus_socket` exists.
+  on the host and that `/run/dbus/system_bus_socket` exists. If the service
+  doesn't exist, BlueZ isn't installed: on Umbrel installed on top of Debian
+  or Ubuntu, `sudo apt install bluez`.
 - **Docker commands fail inside the gadget**: check the Docker toggle on the
   Permissions page — when it's off, the Docker socket isn't available at all.
   (The host's Docker group GID is detected automatically; no manual setup.)

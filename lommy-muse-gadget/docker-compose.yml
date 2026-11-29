@@ -10,8 +10,9 @@ services:
       APP_PORT: 8756
 
   musegadget:
-    # Prebuilt for arm64 by GitHub Actions (.github/workflows/build-image.yml)
-    # on every push — installing the app just pulls it, no build step.
+    # Prebuilt for amd64 and arm64 by GitHub Actions
+    # (.github/workflows/build-image.yml) on every push — installing the app
+    # just pulls the right architecture, no build step.
     image: ghcr.io/thefuckisalommy/lommy-muse-gadget:latest
     restart: on-failure
     stop_grace_period: 1m

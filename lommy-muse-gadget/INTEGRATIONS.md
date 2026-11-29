@@ -5,7 +5,7 @@ apps, each with an individual on/off toggle in the web UI ("App
 integrations" card). This is how Muse acts *inside* those apps (as opposed
 to Docker-level container management, which is a separate toggle).
 
-## Where things live (on the Pi, as the `gadget` user)
+## Where things live (on the Umbrel, as the `gadget` user)
 
 The web UI runs as its own user (`museui`) and owns these files; Muse's
 commands run as `gadget`, which can read them through the group bit only
@@ -31,7 +31,7 @@ while an integration is enabled, and can never change them.
    from the key file: `$(cat /data/control/integrations/keys/immich)`.
 3. **Never store keys anywhere else.** Not in chat, not in git, not in
    `~/MEMORY.md`.
-4. Base URLs are LAN addresses; the Pi reaches them directly.
+4. Base URLs are LAN addresses; the Umbrel reaches them directly.
 
 ## Per-app auth
 
@@ -54,7 +54,7 @@ Custom integrations live in the registry under `custom:<slug>` with their
 auth config inline; `definition_for()` builds a definition from it, so the
 same code paths (toggle, test, remove) work unchanged.
 
-## Example calls (run on the Pi via `system.run`)
+## Example calls (run on the Umbrel via `system.run`)
 
 ```bash
 # Home Assistant: list entity states
