@@ -1,0 +1,6 @@
+# Dev and CI tools, pinned so a new release can't break CI unannounced.
+# Dependabot opens PRs to bump these.
+mypy==2.3.1
+pytest==9.1.1
+pyyaml==6.0.3
+ruff==0.16.9

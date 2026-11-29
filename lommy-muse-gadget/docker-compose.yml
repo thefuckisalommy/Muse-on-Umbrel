@@ -8,7 +8,7 @@ services:
       APP_PORT: 8756
 
   musegadget:
-    # Multi-arch (amd64 + arm64), built by .github/workflows/build-image.yml.
+    # Multi-arch (amd64 + arm64), built by .github/workflows/ci.yml.
     image: ghcr.io/thefuckisalommy/lommy-muse-gadget:latest
     restart: on-failure
     stop_grace_period: 1m

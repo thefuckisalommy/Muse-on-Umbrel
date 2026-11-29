@@ -1,0 +1,115 @@
+name: CI
+
+# Checks and tests every change; publishes the amd64 + arm64 image from main only.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read  # jobs that need more ask for it themselves
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}  # never cancel a publish
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python (matches the image's Debian bookworm)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install pinned dev tools
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint and format
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Type-check
+        run: mypy
+
+      - name: Unit tests
+        run: pytest
+
+      - name: Shellcheck
+        run: shellcheck lommy-muse-gadget/entrypoint.sh tests/smoke.sh
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: lommy-muse-gadget/Dockerfile
+          config: .hadolint.yaml
+
+      - name: Manifests parse
+        run: |
+          python - <<'EOF'
+          import yaml
+          for p in ("umbrel-app-store.yml", "lommy-muse-gadget/umbrel-app.yml",
+                    "lommy-muse-gadget/docker-compose.yml", ".github/dependabot.yml"):
+              yaml.safe_load(open(p))
+              print("ok", p)
+          EOF
+
+  smoke:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: lommy-muse-gadget
+          platforms: linux/amd64
+          load: true
+          tags: muse-gadget:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test the image
+        run: tests/smoke.sh muse-gadget:smoke
+
+  publish:
+    needs: smoke
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/amd64 + linux/arm64
+        uses: docker/build-push-action@v6
+        with:
+          context: lommy-muse-gadget
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # :latest is what docker-compose.yml pulls; sha-* pins an exact build.
+          tags: |
+            ghcr.io/thefuckisalommy/lommy-muse-gadget:latest
+            ghcr.io/thefuckisalommy/lommy-muse-gadget:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

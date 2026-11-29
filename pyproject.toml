@@ -1,0 +1,42 @@
+# Tooling config only: the app ships as a Docker image, not a Python package.
+[project]
+name = "muse-on-umbrel"
+version = "0.1.0"
+description = "Muse Gadget (Meta's Linux Device SDK) packaged as an Umbrel app"
+license = "MIT"
+requires-python = ">=3.11"  # the image's Debian bookworm python3
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+include = ["lommy-muse-gadget/*.py", "tests/*.py"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "C4", "RUF", "PL", "RET", "BLE"]
+ignore = [
+    "PLR2004",  # magic numbers: HTTP codes and file modes read fine inline
+    "PLR0911",  # many returns: request routing is clearer flat
+    "PLR0912",
+    "PLR0915",
+    "PLC0415",  # lazy imports of dbus are deliberate
+    "RUF001",   # typographic dashes in user-facing text are intended
+]
+
+[tool.ruff.lint.pylint]
+max-args = 6  # keyword-only options on small HTML helpers
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = [
+    "PLR0913", "PLR0917",  # pytest fixtures arrive as arguments
+    "E501",                # long literal test data reads better on one line
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+
+[tool.mypy]
+python_version = "3.11"
+files = ["lommy-muse-gadget"]
+ignore_missing_imports = true  # dbus has no type stubs
+check_untyped_defs = true

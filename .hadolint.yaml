@@ -1,0 +1,4 @@
+# Dockerfile lint config (hadolint).
+ignored:
+  - DL3008  # apt versions aren't pinned: Debian security updates should apply on rebuild
+  - DL3013  # the SDK is pinned by commit hash in its git URL, not with ==

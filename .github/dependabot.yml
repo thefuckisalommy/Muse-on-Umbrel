@@ -1,0 +1,25 @@
+# Weekly update PRs; CI checks each one before you merge it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Base image: Debian security fixes reach users only when the image is rebuilt.
+  - package-ecosystem: docker
+    directory: /lommy-muse-gadget
+    schedule:
+      interval: weekly
+
+  # Pinned dev tools in requirements-dev.txt.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      dev-tools:
+        patterns: ["*"]

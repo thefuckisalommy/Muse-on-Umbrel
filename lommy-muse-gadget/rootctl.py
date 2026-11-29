@@ -46,6 +46,7 @@ KEYS_DIR = INTEG_DIR / "keys"
 
 GADGET = "gadget"
 MUSEUI = "museui"
+ROOT_UID = ROOT_GID = 0  # tests run unprivileged and substitute their own
 MAX_READ = 64 * 1024
 
 REQUEST_RE = re.compile(r"[a-z0-9]{1,16}")
@@ -101,14 +102,14 @@ def read_untrusted(
 
 
 def write_file(
-    path: Path, data: str | bytes, uid: int = 0, gid: int | None = None, mode: int = 0o640
+    path: Path, data: str | bytes, uid: int | None = None, gid: int | None = None, mode: int = 0o640
 ) -> None:
     """Atomically write ``data`` with the given owner and mode.
 
     Only for directories no less-trusted user can write to.
     """
-    if gid is None:
-        gid = gid_of(MUSEUI)
+    uid = ROOT_UID if uid is None else uid
+    gid = gid_of(MUSEUI) if gid is None else gid
     if isinstance(data, str):
         data = data.encode()
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -127,7 +128,7 @@ def write_file(
 
 def write_sys(name: str, data: str | bytes, mode: int = 0o640) -> None:
     """Write a root-owned, museui-readable file into sys/."""
-    write_file(SYS_DIR / name, data, uid=0, gid=gid_of(MUSEUI), mode=mode)
+    write_file(SYS_DIR / name, data, uid=ROOT_UID, gid=gid_of(MUSEUI), mode=mode)
 
 
 def write_result_record(name: str, record: dict) -> None:
@@ -167,10 +168,10 @@ def ensure_dir(path: Path, uid: int, gid: int, mode: int) -> None:
 def setup() -> int:
     ui_uid, ui_gid, gadget_gid = uid_of(MUSEUI), gid_of(MUSEUI), gid_of(GADGET)
     CONTROL.mkdir(parents=True, exist_ok=True)
-    os.chown(CONTROL, 0, 0)
+    os.chown(CONTROL, ROOT_UID, ROOT_GID)
     CONTROL.chmod(0o755)
     ensure_dir(UI_DIR, ui_uid, ui_gid, 0o700)
-    ensure_dir(SYS_DIR, 0, ui_gid, 0o750)
+    ensure_dir(SYS_DIR, ROOT_UID, ui_gid, 0o750)
     # setgid: files the UI creates here get group gadget.
     ensure_dir(INTEG_DIR, ui_uid, gadget_gid, 0o2750)
     ensure_dir(KEYS_DIR, ui_uid, gadget_gid, 0o2750)
@@ -229,7 +230,7 @@ def compat_link(name: str, target: Path) -> None:
 
 def migrate() -> int:
     ui = (uid_of(MUSEUI), gid_of(MUSEUI))
-    sys_file = (0, gid_of(MUSEUI))
+    sys_file = (ROOT_UID, gid_of(MUSEUI))
     registry = (uid_of(MUSEUI), gid_of(GADGET))
 
     def valid_token(data: bytes) -> bool:

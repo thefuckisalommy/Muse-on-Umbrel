@@ -172,14 +172,30 @@ The app's Python lives in `lommy-muse-gadget/`:
 | `ui_state.py` | museui | Reads state, sends requests to the supervisor |
 | `integrations.py` | museui | API keys and per-app toggles |
 
-CI runs the same checks you can run locally:
+Unit tests live in `tests/` and run unprivileged, against a temporary
+directory tree and a stand-in for the host's systemd. CI
+(`.github/workflows/ci.yml`) runs these checks on every push and pull
+request; you can run them locally:
 
 ```bash
-pip install ruff mypy
+pip install -r requirements-dev.txt   # pinned versions; Dependabot bumps them
 ruff check . && ruff format --check .
-mypy --ignore-missing-imports --check-untyped-defs lommy-muse-gadget/*.py
-shellcheck lommy-muse-gadget/entrypoint.sh
+mypy
+pytest
+shellcheck lommy-muse-gadget/entrypoint.sh tests/smoke.sh
 ```
+
+CI also lints the Dockerfile with hadolint, builds the amd64 image and runs
+`tests/smoke.sh` against it (needs Docker: `docker build -t muse-gadget:smoke
+lommy-muse-gadget && tests/smoke.sh muse-gadget:smoke`). The image is
+published to GHCR only from `main`, after all of that passes.
+
+Report security issues privately; see [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE). The bundled Muse Gadget SDK is Meta's, under
+Apache-2.0.
 
 ## Security notes
 

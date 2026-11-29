@@ -33,6 +33,7 @@ BT_RESULT = SYS_DIR / "bluetooth.result"
 BT_AUTO_OFF = SYS_DIR / "bluetooth_auto_off"
 HOST_BT_CONF = Path("/host-bluetooth/main.conf")
 IPHONE_DROPIN = Path("/host-systemd/bluetooth.service.d/zz-musegadget.conf")
+SYS_CLASS_BT = Path("/sys/class/bluetooth")  # not namespaced: the host's adapters
 
 # The SDK's own token format (musegadget.config): mgst_ + 43 base64url chars.
 TOKEN_RE = re.compile(r"mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")
@@ -196,18 +197,16 @@ _bt_cache: dict[str, Any] = {"at": 0.0, "value": None}
 def bt_hardware() -> dict[str, Any]:
     """{"adapters": [...] | None, "bluez": bool | None}; None means unknown.
 
-    /sys/class/bluetooth isn't namespaced, so it lists the host's adapters.
     BlueZ is running when something owns org.bluez on the system bus.
     """
     now = time.monotonic()
     if _bt_cache["value"] is not None and now - _bt_cache["at"] < 5:
         return _bt_cache["value"]
-    sys_bt = Path("/sys/class/bluetooth")
     adapters: list[str] | None
     try:
-        adapters = sorted(p.name for p in sys_bt.iterdir() if re.fullmatch(r"hci\d+", p.name))
+        adapters = sorted(p.name for p in SYS_CLASS_BT.iterdir() if re.fullmatch(r"hci\d+", p.name))
     except FileNotFoundError:  # created only once a controller is present
-        adapters = [] if sys_bt.parent.is_dir() else None
+        adapters = [] if SYS_CLASS_BT.parent.is_dir() else None
     except OSError:
         adapters = None
     try:
@@ -262,7 +261,12 @@ def request_bluetooth(action: str) -> None:
 # -- Who is calling -----------------------------------------------------------------
 
 
-def local_peer_uid(client_ip: str, client_port: int) -> int | None:
+PROC_TCP = (("/proc/net/tcp", 8, socket.AF_INET), ("/proc/net/tcp6", 32, socket.AF_INET6))
+
+
+def local_peer_uid(
+    client_ip: str, client_port: int, tables: tuple[tuple[str, int, int], ...] = PROC_TCP
+) -> int | None:
     """The uid of the client process if it runs in this container, else None.
 
     A local client's own socket appears in this namespace's /proc/net/tcp*;
@@ -273,10 +277,7 @@ def local_peer_uid(client_ip: str, client_port: int) -> int | None:
     except ValueError:
         return None
     want = getattr(want, "ipv4_mapped", None) or want
-    for table, width, family in (
-        ("/proc/net/tcp", 8, socket.AF_INET),
-        ("/proc/net/tcp6", 32, socket.AF_INET6),
-    ):
+    for table, width, family in tables:
         try:
             rows = Path(table).read_text().splitlines()[1:]
         except OSError:
