@@ -130,9 +130,12 @@ def write_sys(name: str, data: str | bytes, mode: int = 0o640) -> None:
     write_file(SYS_DIR / name, data, uid=0, gid=gid_of(MUSEUI), mode=mode)
 
 
+def write_result_record(name: str, record: dict) -> None:
+    write_sys(f"{name}.result", json.dumps({**record, "at": int(time.time())}) + "\n")
+
+
 def write_result(name: str, action: str, ok: bool, message: str) -> None:
-    record = {"action": action, "ok": ok, "message": message, "at": int(time.time())}
-    write_sys(f"{name}.result", json.dumps(record) + "\n")
+    write_result_record(name, {"action": action, "ok": ok, "message": message})
 
 
 def take_request(name: str) -> str | None:

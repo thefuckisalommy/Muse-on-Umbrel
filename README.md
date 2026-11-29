@@ -56,8 +56,8 @@ Docker, or reaching other LAN devices such as Home Assistant over HTTP.
   the host's docker group GID from the socket itself, and a toggle in the
   web UI can revoke the gadget's Docker access entirely.
 - The host D-Bus socket is mounted so Bluetooth LE pairing with the Muse app
-  works from inside the container, and so the one-tap Bluetooth fix can
-  restart the host's bluetooth service after you confirm it.
+  works from inside the container, and so the app can set up and restart
+  the host's bluetooth service (see Setup step 1).
 - A setup wizard on port 8756 (behind Umbrel's app proxy and login) backs
   the Umbrel dashboard tile: first run asks for the SDK token (stored only on
   the device) and offers a one-tap pairing button — no SSH needed after
@@ -68,78 +68,46 @@ Docker, or reaching other LAN devices such as Home Assistant over HTTP.
 ## Setup
 
 The image is prebuilt for arm64 and amd64 by GitHub Actions on every push —
-there is nothing to build, and Docker pulls the right one for your machine. After installing, open the app's web UI: it walks you
-through the SDK token and pairing, including the Bluetooth fix below.
+there is nothing to build, and Docker pulls the right one for your machine.
+After installing, open the app's web UI: it walks you through the SDK token
+and pairing.
 
-### 1. Host Bluetooth prep
+### 1. Bluetooth (automatic)
 
-You can skip the manual steps below — the app's web UI handles the
-Bluetooth fix for you: if the host's BlueZ is missing the Android-pairing
-tweak (`ExchangeMTU = 256` under `[GATT]`), the page shows an unmissable
-banner and a **Review & apply the fix** button. It shows exactly what will
-change, backs up the original config, applies the one-line edit, and
-restarts the host's bluetooth service — with a one-tap restore if you ever
-want the original back. No SSH needed.
+Nothing to do. Like Meta's official installer, the app sets up the host's
+Bluetooth for pairing when it starts:
 
-(The host's Docker group GID is detected automatically from the Docker
-socket — there is no manual step for it.)
+- enables and starts the host's `bluetooth` service;
+- sets `ExchangeMTU = 256` under `[GATT]` in `/etc/bluetooth/main.conf`
+  (the Muse Android app fails above it; the original is backed up first);
+- runs bluetoothd with `--noplugin=battery`, via the systemd drop-in
+  `/etc/systemd/system/bluetooth.service.d/zz-musegadget.conf` (the battery
+  plugin makes iPhones drop the pairing).
+
+The host's Bluetooth restarts only when one of these actually changes.
+The Home page shows **Bluetooth: ready for pairing ✓**; if anything is off,
+it says what and offers a **Fix Bluetooth** button that runs the same setup
+again. **Undo Bluetooth changes** (under "Bluetooth settings" on Home)
+restores the original settings and stops the app from re-applying them
+until you tap Fix Bluetooth.
 
 <details>
-<summary>Doing the MTU tweak by hand (optional fallback)</summary>
+<summary>Doing it by hand (optional)</summary>
 
-The tweak caps the negotiated GATT MTU at 256: the Muse Android app writes
-(MTU - 3)-byte packets and fails when BlueZ negotiates above 512 — the same
-cap the ESP32 firmware uses. On the Umbrel host (via SSH):
+On the Umbrel host (via SSH):
 
 ```bash
-ssh umbrel@umbrel.local
-# BlueZ must be running for Bluetooth LE pairing:
 sudo systemctl enable --now bluetooth
-
-# Keep the negotiated GATT MTU at 256 (the Muse Android app needs this):
-sudo python3 - <<'EOF'
-import re
-p = "/etc/bluetooth/main.conf"
-t = open(p).read() if __import__("os").path.exists(p) else ""
-if not re.search(r"^\s*ExchangeMTU\s*=\s*256\s*$", t, re.M):
-    t = re.sub(r"^\s*#\s*ExchangeMTU\s*=.*$", "ExchangeMTU = 256", t, count=1, flags=re.M) \
-        if re.search(r"^\s*#\s*ExchangeMTU\s*=.*$", t, re.M) else \
-        t.rstrip("\n") + "\n\n[GATT]\nExchangeMTU = 256\n"
-    open(p, "w").write(t)
-    print("set ExchangeMTU = 256")
-else:
-    print("already set")
-EOF
-
-sudo systemctl restart bluetooth
-```
-
-</details>
-
-**iPhone only:** BlueZ's battery plugin tries to read the phone's battery
-level, which iPhones answer only over a bonded link — so BlueZ asks the
-phone to bond, the gadget refuses, and iOS drops the pairing. The app's
-Bluetooth page has a one-tap **iPhone fix** for this: it writes a systemd
-drop-in that restarts bluetoothd with `--noplugin=battery` (your current
-bluetoothd path is detected automatically), with a one-tap restore.
-
-<details>
-<summary>Doing it by hand (optional fallback)</summary>
-
-```bash
+# Add under [GATT] in /etc/bluetooth/main.conf (create the section if needed):
+#   ExchangeMTU = 256
 sudo mkdir -p /etc/systemd/system/bluetooth.service.d
-sudo tee /etc/systemd/system/bluetooth.service.d/zz-musegadget.conf >/dev/null <<'EOF'
-# Written for the musegadget container: never ask phones to bond.
-[Service]
-ExecStart=
-ExecStart=/usr/libexec/bluetooth/bluetoothd --noplugin=battery
-EOF
+printf '[Service]\nExecStart=\nExecStart=/usr/libexec/bluetooth/bluetoothd --noplugin=battery\n' \
+  | sudo tee /etc/systemd/system/bluetooth.service.d/zz-musegadget.conf
 sudo systemctl daemon-reload && sudo systemctl restart bluetooth
 ```
 
-(If your umbrelOS keeps `bluetoothd` at a different path, adjust the
-`ExecStart=` line to match `systemctl cat bluetooth.service`. The
-`--noplugin=battery` part is what matters.)
+(Match the `ExecStart=` path to `systemctl cat bluetooth.service` if it
+differs; the `--noplugin=battery` part is what matters.)
 </details>
 
 ### 2. Add this repo as a community store
@@ -168,8 +136,7 @@ Open the app from the Umbrel dashboard (or browse to
    Devices → Developer mode ON → Add Device** → choose the
    `MuseGadgetXXXXXX` shown on the page. Pairing stays open 10 minutes.
 
-The page also warns you if the host Bluetooth MTU tweak from step 1 was
-skipped (Android pairing fails without it).
+If Bluetooth isn't ready, the page says why and offers **Fix Bluetooth**.
 
 ### Advanced (all optional)
 
@@ -199,7 +166,7 @@ The app's Python lives in `lommy-muse-gadget/`:
 |------|---------|------|
 | `entrypoint.sh` | root | Supervises the UI, daemon and pairing; applies UI requests |
 | `rootctl.py` | root | Safe file handling for the supervisor (layout, migration, requests) |
-| `bt_fix.py` | root | Applies/reverts the host Bluetooth fixes |
+| `bt_fix.py` | root | Sets up (or undoes) the host's Bluetooth for pairing |
 | `status.py` | museui | HTTP server: routing and request checks |
 | `ui_pages.py` | museui | The HTML |
 | `ui_state.py` | museui | Reads state, sends requests to the supervisor |
@@ -293,5 +260,6 @@ it before you rely on it. Ask Muse in chat (e.g. "list my Immich albums",
 - **Docker commands fail inside the gadget**: check the Docker toggle on the
   Permissions page — when it's off, the Docker socket isn't available at all.
   (The host's Docker group GID is detected automatically; no manual setup.)
-- **iOS pairing drops**: the `--noplugin=battery` drop-in from step 1
-  wasn't applied or `bluetoothd` wasn't restarted.
+- **Pairing fails, or drops on iPhone**: tap **Fix Bluetooth** on Home. If
+  Bluetooth already shows ready, check "Bluetooth settings" there in case the
+  changes were undone. The last run's message says what failed.

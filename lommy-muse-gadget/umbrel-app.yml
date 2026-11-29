@@ -16,7 +16,10 @@ description: >-
   managing your other Umbrel apps through Docker, or reaching other devices on
   your LAN such as Home Assistant. Commands run as an unprivileged 'gadget'
   user. The container mounts the host Docker socket so it can manage sibling
-  containers, and the host D-Bus socket so Bluetooth LE pairing works.
+  containers, and the host D-Bus socket so Bluetooth LE pairing works. Like
+  Meta's official installer, it sets up the host's Bluetooth for pairing
+  (enables the service, caps the BLE MTU at 256 for Android, and turns off
+  BlueZ's battery plugin for iPhone); one tap in the app undoes this.
 developer: Lommy
 website: https://github.com/thefuckisalommy/Muse-on-Umbrel
 dependencies: []
@@ -34,4 +37,5 @@ releaseNotes: >-
   SDK does, stops the daemon from restart-looping on a bad token, and fixes
   several web UI bugs. Now runs on every Umbrel, not just Raspberry Pi:
   the image is built for x86 too, and the app tells you if Bluetooth is
-  missing. Pinned to muse-gadget-sdk commit b139b45.
+  missing. Bluetooth now sets itself up automatically, like Meta's
+  installer, with a one-tap Fix Bluetooth button if anything is off. Pinned to muse-gadget-sdk commit b139b45.

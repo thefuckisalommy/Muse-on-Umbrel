@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Apply or revert the host Bluetooth fixes, as root.
+"""Set up the host's Bluetooth for pairing, as root, like upstream's install.sh.
 
-entrypoint.sh runs this when the web UI drops a request into
-/data/control/ui. Each request holds "apply" or "restore":
+Pairing with the Muse app needs three things on the host:
 
-- ``bt_fix``: sets ``ExchangeMTU = 256`` under [GATT] in the host's
-  /etc/bluetooth/main.conf (backed up first). The Muse Android app fails
-  when BlueZ negotiates a larger MTU.
-- ``bt_iphone``: adds a systemd drop-in that runs bluetoothd with
-  ``--noplugin=battery``. That plugin makes BlueZ ask iPhones to bond,
-  the gadget refuses, and iOS drops the pairing.
+- bluetooth.service enabled and running;
+- ``ExchangeMTU = 256`` under [GATT] in /etc/bluetooth/main.conf (the
+  Android app fails above it); the original is backed up once;
+- bluetoothd run with ``--noplugin=battery``, via a systemd drop-in (the
+  plugin makes iPhones drop the pairing).
 
-Results go to /data/control/sys/<name>.result.
+Usage:
+    bt_fix.py auto     at startup: fix, unless the user chose Undo
+    bt_fix.py request  handle ui/bluetooth.request ("fix" or "undo")
+
+The outcome goes to /data/control/sys/bluetooth.result.
 """
 
 from __future__ import annotations
@@ -21,28 +23,27 @@ import json
 import re
 import shlex
 import sys
-from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import rootctl
 
 HOST_CONF = Path("/host-bluetooth/main.conf")
 BACKUP = rootctl.SYS_DIR / "main.conf.bak"
 BACKUP_META = rootctl.SYS_DIR / "main.conf.bak.meta"
+AUTO_OFF = rootctl.SYS_DIR / "bluetooth_auto_off"  # set by Undo
 
 IPHONE_DROPIN = Path("/host-systemd/bluetooth.service.d/zz-musegadget.conf")
 IPHONE_MARKER = "# Written by the Muse Gadget app (iPhone pairing fix)."
+UNIT = "bluetooth.service"
+SYSTEMD = "org.freedesktop.systemd1"
 
 SECTION_RE = re.compile(r"\[\s*(.+?)\s*\]")
 MTU_KEY_RE = re.compile(r"(?i)ExchangeMTU\s*=")
 MTU_OK_RE = re.compile(r"(?i)ExchangeMTU\s*=\s*256\s*$")
 MTU_LINE = "ExchangeMTU = 256"
-MANUAL_RESTART = "run `sudo systemctl restart bluetooth` on the host."
-MANUAL_RELOAD = (
-    "run `sudo systemctl daemon-reload && sudo systemctl restart bluetooth` on the host."
-)
 
-Outcome = tuple[bool, str]
+Result = dict[str, Any]
 
 
 def is_comment(line: str) -> bool:
@@ -83,13 +84,6 @@ def set_mtu(text: str) -> tuple[str, bool]:
     return "\n".join(out) + "\n", changed
 
 
-def mtu_is_set(text: str) -> bool:
-    return any(
-        not is_comment(s) and MTU_OK_RE.match(s)
-        for s in (line.strip() for line in text.splitlines())
-    )
-
-
 def add_noplugin_battery(argv: list[str]) -> tuple[list[str], bool]:
     """Return (argv, changed) with "battery" in bluetoothd's --noplugin list.
 
@@ -119,202 +113,171 @@ def add_noplugin_battery(argv: list[str]) -> tuple[list[str], bool]:
     return out, True
 
 
-# -- systemd over D-Bus -----------------------------------------------------------
+# -- Host systemd over D-Bus --------------------------------------------------------
 
 
-def systemd_manager():
-    import dbus
+class Systemd:
+    def __init__(self) -> None:
+        import dbus
 
-    bus = dbus.SystemBus()
-    obj = bus.get_object("org.freedesktop.systemd1", "/org/freedesktop/systemd1")
-    return bus, dbus.Interface(obj, "org.freedesktop.systemd1.Manager")
+        self.dbus = dbus
+        self.bus = dbus.SystemBus()
+        obj = self.bus.get_object(SYSTEMD, "/org/freedesktop/systemd1")
+        self.mgr = dbus.Interface(obj, f"{SYSTEMD}.Manager")
 
+    def prop(self, iface: str, name: str) -> Any:
+        unit = self.bus.get_object(SYSTEMD, self.mgr.LoadUnit(UNIT))
+        return self.dbus.Interface(unit, "org.freedesktop.DBus.Properties").Get(
+            f"{SYSTEMD}.{iface}", name
+        )
 
-def restart_bluetooth(reload: bool = False) -> None:
-    _, mgr = systemd_manager()
-    if reload:
-        mgr.Reload()  # daemon-reload, so drop-in changes apply
-    mgr.RestartUnit("bluetooth.service", "replace")
+    def installed(self) -> bool:
+        return str(self.prop("Unit", "LoadState")) == "loaded"
 
+    def active(self) -> bool:
+        return str(self.prop("Unit", "ActiveState")) == "active"
 
-def bluetooth_argv() -> list[str] | None:
-    """bluetooth.service's current ExecStart argv, or None if unreadable."""
-    import dbus
+    def exec_start(self) -> list[str] | None:
+        value = self.prop("Service", "ExecStart")
+        return [str(a) for a in value[0][1]] if value else None
 
-    bus, mgr = systemd_manager()
-    try:
-        unit = bus.get_object("org.freedesktop.systemd1", mgr.GetUnit("bluetooth.service"))
-        props = dbus.Interface(unit, "org.freedesktop.DBus.Properties")
-        exec_start = props.Get("org.freedesktop.systemd1.Service", "ExecStart")
-    except dbus.DBusException:
-        return None
-    return [str(a) for a in exec_start[0][1]] if exec_start else None
+    def enable(self) -> None:
+        with contextlib.suppress(self.dbus.DBusException):
+            self.mgr.EnableUnitFiles([UNIT], False, True)
 
+    def reload(self) -> None:
+        self.mgr.Reload()
 
-def try_restart(reload: bool = False) -> str | None:
-    """Restart bluetooth; return an error message instead of raising."""
-    try:
-        restart_bluetooth(reload)
-    except Exception as e:  # noqa: BLE001 - any D-Bus failure is reported to the user
-        return str(e)
-    return None
+    def restart(self) -> None:
+        self.mgr.RestartUnit(UNIT, "replace")
 
 
-# -- MTU fix ---------------------------------------------------------------------
+# -- Fix and undo ----------------------------------------------------------------
 
 
-def apply_mtu() -> Outcome:
+def fix_mtu() -> bool:
+    """Apply the MTU setting; return True if main.conf changed."""
     existed = HOST_CONF.exists()
     original = HOST_CONF.read_text() if existed else ""
     new_text, changed = set_mtu(original)
-    if not changed:
-        return True, "ExchangeMTU = 256 is already set — nothing changed."
-    if not BACKUP.exists():  # back up once; never overwrite the original
-        rootctl.write_sys(BACKUP.name, original)
-        rootctl.write_sys(BACKUP_META.name, json.dumps({"existed": existed}) + "\n")
-    HOST_CONF.write_text(new_text)
-
-    error = try_restart()
-    note = (
-        "bluetooth service restarted."
-        if error is None
-        else f"config updated but bluetooth couldn't be restarted ({error}); {MANUAL_RESTART}"
-    )
-    try:
-        verified = mtu_is_set(HOST_CONF.read_text())
-    except OSError:
-        verified = False
-    if not verified:
-        return False, f"Wrote the config but verification failed — {note}"
-    if error is None:
-        return True, (
-            "Fix applied: original config backed up, ExchangeMTU = 256 set under "
-            "[GATT], bluetooth restarted. You can now pair from the Muse app."
-        )
-    return True, f"Fix applied to the config file. {note}"
+    if changed:
+        if not BACKUP.exists():  # keep the true original
+            rootctl.write_sys(BACKUP.name, original)
+            rootctl.write_sys(BACKUP_META.name, json.dumps({"existed": existed}) + "\n")
+        HOST_CONF.write_text(new_text)
+    return changed
 
 
-def restore_mtu() -> Outcome:
-    if not BACKUP.exists():
-        return False, "No backup found — nothing to restore."
-    try:
-        existed = json.loads(BACKUP_META.read_text()).get("existed", True)
-    except (OSError, ValueError):
-        existed = True
-    if existed:
-        HOST_CONF.write_text(BACKUP.read_text())
-    else:
-        HOST_CONF.unlink(missing_ok=True)
-    # Drop the backup, so a later apply backs up the then-current config.
-    BACKUP.unlink(missing_ok=True)
-    BACKUP_META.unlink(missing_ok=True)
+def fix_iphone(systemd: Systemd) -> tuple[bool, bool]:
+    """Ensure bluetoothd runs without the battery plugin.
 
-    error = try_restart()
-    if error is None:
-        return True, "Original Bluetooth config restored. bluetooth service restarted."
-    return True, (
-        f"Original Bluetooth config restored, but bluetooth couldn't be restarted "
-        f"({error}); {MANUAL_RESTART}"
-    )
-
-
-# -- iPhone fix ----------------------------------------------------------------
-
-
-def apply_iphone() -> Outcome:
-    try:
-        if IPHONE_DROPIN.exists():
-            if IPHONE_MARKER in IPHONE_DROPIN.read_text():
-                return True, "iPhone fix is already applied — nothing changed."
-            return False, (
-                f"{IPHONE_DROPIN} already exists but wasn't written by this app — "
-                "refusing to overwrite it. Remove it by hand if you're sure."
-            )
-    except OSError as e:
-        return False, f"Could not check the systemd drop-in dir: {e}"
-
-    argv = bluetooth_argv()
+    Returns (ok, changed). Never overwrites a drop-in this app didn't write.
+    """
+    if IPHONE_DROPIN.exists():
+        return IPHONE_MARKER in IPHONE_DROPIN.read_text(), False
+    argv = systemd.exec_start()
     if not argv:
-        return False, (
-            "Could not read bluetooth.service's start command from the host — "
-            "use the manual steps in the setup guide instead."
-        )
+        return False, False
     argv, changed = add_noplugin_battery(argv)
     if not changed:
-        return True, "bluetoothd already runs without the battery plugin — nothing changed."
-
-    dropin = "\n".join(
-        [
-            IPHONE_MARKER,
-            "# Runs bluetoothd without the battery plugin, which makes iPhones drop",
-            "# pairing. Remove this file (or use Restore in the app) to undo.",
-            "[Service]",
-            "ExecStart=",
-            f"ExecStart={shlex.join(argv)}",
-            "",
-        ]
-    )
-    try:
-        IPHONE_DROPIN.parent.mkdir(parents=True, exist_ok=True)
-        IPHONE_DROPIN.write_text(dropin)
-    except OSError as e:
-        return False, f"Could not write the systemd drop-in: {e}"
-
-    if error := try_restart(reload=True):
-        return False, f"Drop-in written, but restarting bluetooth failed ({error}); {MANUAL_RELOAD}"
-    return True, (
-        "iPhone fix applied: bluetoothd now starts with --noplugin=battery and the "
-        "bluetooth service was restarted. Pairing from iPhone should work now."
-    )
+        return True, False  # already disabled by the host's own config
+    lines = [
+        IPHONE_MARKER,
+        "# Runs bluetoothd without the battery plugin, which makes iPhones drop",
+        "# pairing. Use Undo in the app, or delete this file, to revert.",
+        "[Service]",
+        "ExecStart=",
+        f"ExecStart={shlex.join(argv)}",
+    ]
+    IPHONE_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    IPHONE_DROPIN.write_text("\n".join(lines) + "\n")
+    return True, True
 
 
-def restore_iphone() -> Outcome:
-    try:
-        if not IPHONE_DROPIN.exists():
-            return True, "iPhone fix isn't applied — nothing to restore."
+def fix() -> Result:
+    systemd = Systemd()
+    if not systemd.installed():
+        return {
+            "ok": False,
+            "installed": False,
+            "message": "BlueZ (the Linux Bluetooth service) isn't installed on the Umbrel host.",
+        }
+    mtu_changed = fix_mtu()
+    iphone_ok, iphone_changed = fix_iphone(systemd)
+    if iphone_changed:
+        systemd.reload()
+    systemd.enable()
+    restarted = mtu_changed or iphone_changed or not systemd.active()
+    if restarted:
+        systemd.restart()
+
+    message = "Bluetooth is set up for pairing."
+    if not iphone_ok:
+        message += (
+            " The iPhone setting couldn't be applied (a custom bluetooth.service "
+            "drop-in is in the way), so iPhone pairing may drop; Android is fine."
+        )
+    if restarted:
+        message += " The host's bluetooth service was restarted."
+    return {"ok": True, "installed": True, "iphone_ok": iphone_ok, "message": message}
+
+
+def undo() -> Result:
+    if BACKUP.exists():
+        try:
+            existed = json.loads(BACKUP_META.read_text()).get("existed", True)
+        except (OSError, ValueError):
+            existed = True
+        if existed:
+            HOST_CONF.write_text(BACKUP.read_text())
+        else:
+            HOST_CONF.unlink(missing_ok=True)
+        BACKUP.unlink(missing_ok=True)
+        BACKUP_META.unlink(missing_ok=True)
+    if IPHONE_DROPIN.exists() and IPHONE_MARKER in IPHONE_DROPIN.read_text():
         IPHONE_DROPIN.unlink()
-    except OSError as e:
-        return False, f"Could not remove the drop-in: {e}"
-    with contextlib.suppress(OSError):
-        IPHONE_DROPIN.parent.rmdir()  # only if now empty
-
-    if error := try_restart(reload=True):
-        return False, f"Drop-in removed, but restarting bluetooth failed ({error}); {MANUAL_RELOAD}"
-    return True, (
-        "iPhone fix removed: bluetoothd is back to its original start command and "
-        "the bluetooth service was restarted."
-    )
-
-
-# -- Request handling ------------------------------------------------------------
-
-FIXES: dict[str, dict[str, Callable[[], Outcome]]] = {
-    "bt_fix": {"apply": apply_mtu, "restore": restore_mtu},
-    "bt_iphone": {"apply": apply_iphone, "restore": restore_iphone},
-}
+        with contextlib.suppress(OSError):
+            IPHONE_DROPIN.parent.rmdir()  # only if now empty
+    rootctl.write_sys(AUTO_OFF.name, "1\n")
+    systemd = Systemd()
+    systemd.reload()
+    systemd.restart()
+    return {
+        "ok": True,
+        "undone": True,
+        "message": "Bluetooth changes undone; the original settings are back. "
+        "Pairing may fail until you tap Fix Bluetooth again.",
+    }
 
 
-def process(name: str) -> None:
-    """Handle ui/NAME.request, if one is pending."""
-    action = rootctl.take_request(name)
-    if action is None:
-        return
-    handler = FIXES[name].get(action)
+def run(action: str) -> None:
+    if action == "fix":
+        AUTO_OFF.unlink(missing_ok=True)
     try:
-        ok, message = handler() if handler else (False, f"Unknown request: {action!r}.")
-    except Exception as e:  # noqa: BLE001 - never crash the supervisor loop
-        ok, message = False, f"Fix failed: {e}"
+        result = fix() if action == "fix" else undo()
+    except Exception as e:  # noqa: BLE001 - D-Bus or file errors are shown to the user
+        result = {"ok": False, "message": f"Couldn't change the host's Bluetooth settings: {e}"}
+    result["action"] = action
     try:
-        rootctl.write_result(name, action, ok, message)
+        rootctl.write_result_record("bluetooth", result)
     except OSError as e:
         print(f"bt_fix: cannot write result: {e}", file=sys.stderr)
 
 
-def main() -> int:
-    for name in FIXES:
-        process(name)
+def main(argv: list[str]) -> int:
+    match argv[1:]:
+        case ["auto"]:
+            if not AUTO_OFF.exists():
+                run("fix")
+        case ["request"]:
+            action = rootctl.take_request("bluetooth")
+            if action in {"fix", "undo"}:
+                run(action)
+        case _:
+            print(__doc__, file=sys.stderr)
+            return 2
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))

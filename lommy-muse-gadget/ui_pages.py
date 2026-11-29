@@ -11,10 +11,9 @@ from typing import Any
 import integrations as integ
 import ui_state as state
 
-PAGES = ("home", "permissions", "integrations", "bluetooth")
+PAGES = ("home", "permissions", "integrations")
 NAV = (
     ("home", "/", "Home"),
-    ("bluetooth", "/bluetooth", "Bluetooth"),
     ("permissions", "/?page=permissions", "Permissions"),
     ("integrations", "/?page=integrations", "Integrations"),
 )
@@ -206,101 +205,75 @@ needed once, to pair.</p>""",
     "card alert",
 )
 
-BT_NO_BLUEZ = """<h2>&#9888; The host's Bluetooth service isn't running</h2>
-<p>A Bluetooth adapter is present ({adapters}), but BlueZ &mdash; the Linux
-Bluetooth service this app pairs through &mdash; isn't running on the Umbrel
-host. On the host (via SSH):</p>
-<pre>sudo systemctl enable --now bluetooth</pre>
-<p class="small">If that reports that <code>bluetooth.service</code> doesn't exist,
-BlueZ isn't installed on this host. On Umbrel installed on top of Debian or Ubuntu:
-<code>sudo apt install bluez</code>, then run the command above.</p>"""
-
-BT_MTU_NEEDED = card(
-    """<h2>&#9888; Pairing will not work yet</h2>
-<p>Your Umbrel host's Bluetooth needs a one-line tweak (<code>ExchangeMTU = 256</code>)
-before the Muse app can pair over Bluetooth LE. <b>Without it, pairing fails.</b></p>
-<form method="get" action="/bluetooth">
-<button type="submit">Review &amp; apply the fix</button></form>""",
-    "card alert",
+APPLYING = (
+    '<p>Bluetooth: <b class="warn">fixing&hellip;</b> this takes about 20 seconds; '
+    "the page refreshes automatically.</p>"
 )
 
-APPLYING = (
-    '<p><b class="warn">Applying the {what}&hellip;</b> this takes about 20 seconds; '
-    "this page refreshes automatically.</p>"
+BT_NOT_INSTALLED = """<p>The app can't install it for you. On Umbrel installed on top of
+Debian or Ubuntu, run <code>sudo apt install bluez</code> on the host (via SSH), then
+tap Check again.</p>"""
+
+BT_UNDO_CONFIRM = (
+    "Undo the app's Bluetooth changes and restart the host's bluetooth service? "
+    "Pairing may fail until you tap Fix Bluetooth again."
 )
 
 
 def bluetooth_status() -> tuple[str, str, int | None]:
-    """(banner, status lines, refresh) describing the host's Bluetooth setup."""
-    hw = state.bt_hardware()
-    mtu = state.mtu_status()
-    fix = state.bt_fix_state()
-    iphone = state.bt_iphone_state()
-    refresh = 5 if fix["pending"] or iphone["pending"] else None
+    """(banner, status line, refresh) for the host's Bluetooth setup."""
+    bt = state.bluetooth_state()
+    if bt["pending"]:
+        return "", APPLYING, 5
+    if bt["adapters"] == []:
+        return BT_NO_ADAPTER, '<p>Bluetooth: <b class="no">no adapter found</b></p>', None
 
-    adapters = hw["adapters"]
-    names = escape(", ".join(adapters or []))
-    if adapters == []:
-        hw_banner = BT_NO_ADAPTER
-        lines = '<p>Bluetooth adapter: <b class="no">none found</b></p>'
-    elif adapters and hw["bluez"] is False:
-        hw_banner = card(BT_NO_BLUEZ.format(adapters=names), "card alert")
-        lines = (
-            '<p>Bluetooth: <b class="no">service not running</b> '
-            f'<span class="small">(adapter {names})</span></p>'
+    result = bt["result"] or {}
+    problems = []
+    if result.get("installed") is False:
+        problems.append("BlueZ, the Linux Bluetooth service, isn't installed on the host")
+    elif bt["bluez"] is False:
+        problems.append("the host's Bluetooth service isn't running")
+    if not bt["mtu_ok"]:
+        problems.append("the setting Android pairing needs isn't applied")
+    if not bt["iphone_ok"]:
+        problems.append("the setting iPhone pairing needs isn't applied")
+    last = f'<p class="small">Last run: {outcome(bt["result"])}</p>' if bt["result"] else ""
+
+    if not problems:
+        names = escape(", ".join(bt["adapters"] or []))
+        undo = post_button(
+            "/bluetooth/undo", "Undo Bluetooth changes", danger=True, confirm=BT_UNDO_CONFIRM
         )
+        return (
+            "",
+            (
+                f'<p>Bluetooth: <b class="ok">ready for pairing {CHECK}</b> '
+                f'<span class="small">{names}</span></p>'
+                f'<details><summary class="small">Bluetooth settings</summary>'
+                '<p class="small">The app set up the host the way Meta\'s installer does: '
+                "<code>ExchangeMTU = 256</code> for Android, and bluetoothd without its battery "
+                "plugin for iPhone.</p>"
+                f"{undo}</details>"
+            ),
+            None,
+        )
+
+    why = "; ".join(problems)
+    if result.get("installed") is False:
+        action = BT_NOT_INSTALLED + post_button("/bluetooth/fix", "Check again")
     else:
-        hw_banner = ""
-        lines = f'<p>Bluetooth adapter: <b class="ok">{names} {CHECK}</b></p>' if adapters else ""
-
-    last = (
-        card(
-            f"<p>Bluetooth fix ({escape(str(fix['result'].get('action', '')))}): "
-            f"{outcome(fix['result'])}</p>"
+        action = (
+            "<p>One tap sets it up the way Meta's installer does. The host's Bluetooth "
+            "restarts for a few seconds.</p>" + post_button("/bluetooth/fix", "Fix Bluetooth")
         )
-        if fix["result"]
-        else ""
+    banner = card(
+        f"<h2>&#9888; Bluetooth isn't ready for pairing</h2><p>{why[0].upper() + why[1:]}.</p>"
+        + action
+        + last,
+        "card alert",
     )
-    banner = ""
-    if fix["pending"]:
-        banner = card(APPLYING.format(what="Bluetooth fix"))
-    elif mtu is False:
-        banner = BT_MTU_NEEDED + last
-    elif mtu is True and fix["has_backup"]:
-        lines += (
-            f'<p>Host Bluetooth fix: <b class="ok">applied {CHECK}</b> '
-            '<span class="small">(original config backed up)</span></p>'
-            + post_button(
-                "/bluetooth/restore",
-                "Restore original Bluetooth config",
-                danger=True,
-                confirm="Restore the original Bluetooth config and restart the bluetooth "
-                "service? Pairing from Android will stop working until the fix is re-applied.",
-            )
-            + last
-        )
-    elif mtu is True:
-        lines += (
-            f'<p class="small">Host Bluetooth MTU: <b class="ok">256 {CHECK}</b> '
-            "(set manually on the host)</p>"
-        )
-    if hw_banner:  # no adapter / no BlueZ: the MTU tweak can't help yet
-        banner = hw_banner + ("" if fix["pending"] else last)
-
-    if iphone["pending"]:
-        lines += APPLYING.format(what="iPhone fix")
-    elif iphone["applied"]:
-        lines += (
-            f'<p>iPhone fix: <b class="ok">applied {CHECK}</b> '
-            '<span class="small">(bluetoothd runs without the battery plugin)</span></p>'
-        )
-    else:
-        lines += (
-            '<p>iPhone fix: <span class="small">not applied</span> &mdash; '
-            '<a href="/bluetooth">set up</a> '
-            '<span class="small">(only needed when pairing from an iPhone)</span></p>'
-        )
-    return banner, lines, refresh
+    return banner, '<p>Bluetooth: <b class="no">needs fixing</b></p>', None
 
 
 def pair_section(page: str, ble_name: str) -> tuple[str, int | None]:
@@ -502,75 +475,3 @@ def integrations(page: str = "integrations") -> View:
         "unreadable, so Muse cannot use it until you turn it back on.</p>"
     )
     return View(card("<h2>App integrations</h2>" + intro + "\n".join(blocks)))
-
-
-# -- Bluetooth --------------------------------------------------------------------
-
-MTU_CONFIRM = """<h2>Apply the Bluetooth fix</h2>
-<p>This will change <b>one setting</b> on the Umbrel host:</p>
-<ol>
-<li>Back up <code>/etc/bluetooth/main.conf</code> (kept on the device, restorable below).</li>
-<li>Set <code>ExchangeMTU = 256</code> under <code>[GATT]</code> — a minimal edit; comments
-and everything else are left alone.</li>
-<li>Restart the host's <code>bluetooth</code> service so it takes effect (Bluetooth drops
-for a few seconds).</li>
-</ol>
-<p class="small">This only lowers the Bluetooth LE packet-size ceiling from 517 to 256
-bytes. It does not affect classic Bluetooth audio, Wi-Fi, or any other app's settings,
-and it is fully reversible.</p>
-<p class="small">Current <code>main.conf</code> Bluetooth setting:</p><pre>{preview}</pre>
-<form method="post" action="/bluetooth/apply">
-<button type="submit">Apply the fix</button>
-<a href="/" style="margin-left:1rem;color:#999;">Cancel</a>
-</form>
-<details><summary>Prefer to do it manually?</summary>
-<pre>ssh umbrel@umbrel.local
-# add under [GATT] in /etc/bluetooth/main.conf:
-#   ExchangeMTU = 256
-sudo systemctl restart bluetooth</pre>
-</details>"""
-
-IPHONE_CONFIRM = """<h2>Pairing from an iPhone?</h2>
-<p>BlueZ's battery plugin tries to read your iPhone's battery level, which iPhones only
-answer over a bonded link. The gadget refuses to bond, so iOS drops the pairing. The fix
-restarts the host's bluetooth service without the battery plugin.</p>
-<p>This writes <b>one file</b> on the Umbrel host:</p>
-<ol>
-<li>Create <code>/etc/systemd/system/bluetooth.service.d/zz-musegadget.conf</code> — a
-drop-in that re-runs bluetoothd with <code>--noplugin=battery</code> (the current start
-command is preserved, the flag is appended).</li>
-<li>Reload systemd and restart the host's <code>bluetooth</code> service (Bluetooth drops
-for a few seconds).</li>
-</ol>
-<p class="small">Nothing else changes, and removing the file restores the original
-behavior. Android pairing doesn't need this.</p>
-{status}"""
-
-
-def bluetooth() -> View:
-    iphone = state.bt_iphone_state()
-    if iphone["pending"]:
-        status, refresh = APPLYING.format(what="iPhone fix"), 5
-    else:
-        refresh = None
-        if iphone["applied"]:
-            status = (
-                f'<p>iPhone fix: <b class="ok">applied {CHECK}</b> '
-                '<span class="small">(bluetoothd runs without the battery plugin)</span></p>'
-                + post_button(
-                    "/bluetooth/iphone-restore",
-                    "Remove iPhone fix",
-                    danger=True,
-                    confirm="Remove the iPhone fix and restart the bluetooth service? "
-                    "Pairing from iPhone will stop working until it is re-applied.",
-                )
-            )
-        else:
-            status = '<p>iPhone fix: <b class="no">not applied</b></p>' + post_button(
-                "/bluetooth/iphone-apply", "Apply iPhone fix"
-            )
-        if iphone["result"]:
-            status += f'<p class="small">Last run: {outcome(iphone["result"])}</p>'
-    body = card(MTU_CONFIRM.format(preview=escape(state.gatt_preview())))
-    body += card(IPHONE_CONFIRM.format(status=status))
-    return View(body, refresh)

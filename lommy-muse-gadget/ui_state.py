@@ -29,7 +29,8 @@ PAIR_UNTIL_FILE = SYS_DIR / "pair_until"
 PAIR_PID_FILE = SYS_DIR / "pair.pid"
 PAIR_LOG_FILE = SYS_DIR / "pair.log"
 DOCKER_ENABLED_FILE = SYS_DIR / "docker_enabled"
-BT_BACKUP = SYS_DIR / "main.conf.bak"
+BT_RESULT = SYS_DIR / "bluetooth.result"
+BT_AUTO_OFF = SYS_DIR / "bluetooth_auto_off"
 HOST_BT_CONF = Path("/host-bluetooth/main.conf")
 IPHONE_DROPIN = Path("/host-systemd/bluetooth.service.d/zz-musegadget.conf")
 
@@ -199,7 +200,7 @@ def bt_hardware() -> dict[str, Any]:
     BlueZ is running when something owns org.bluez on the system bus.
     """
     now = time.monotonic()
-    if _bt_cache["value"] is not None and now - _bt_cache["at"] < 10:
+    if _bt_cache["value"] is not None and now - _bt_cache["at"] < 5:
         return _bt_cache["value"]
     sys_bt = Path("/sys/class/bluetooth")
     adapters: list[str] | None
@@ -240,35 +241,22 @@ def mtu_status() -> bool | None:
     return False
 
 
-def gatt_preview() -> str:
-    """The [GATT] section of the host's main.conf, for the confirm page."""
-    try:
-        text = HOST_BT_CONF.read_text()
-    except OSError:
-        text = ""
-    lines: list[str] = []
-    for raw in text.splitlines():
-        if section := SECTION_RE.match(raw.strip()):
-            if lines:
-                break
-            if section.group(1).upper() == "GATT":
-                lines.append(raw)
-        elif lines:
-            lines.append(raw)
-    return "\n".join(lines).strip() if lines else "(no [GATT] section yet)"
+def bluetooth_state() -> dict[str, Any]:
+    """Pairing readiness: hardware, the two host settings, and the last fix/undo."""
+    result = read_json(BT_RESULT)
+    return {
+        **bt_hardware(),
+        "mtu_ok": mtu_status() is True,
+        "iphone_ok": exists(IPHONE_DROPIN) or bool(result and result.get("iphone_ok")),
+        "auto_off": exists(BT_AUTO_OFF),
+        "pending": exists(UI_DIR / "bluetooth.request"),
+        "result": result,
+    }
 
 
-def bt_fix_state() -> dict[str, Any]:
-    return {"has_backup": exists(BT_BACKUP), **request_state("bt_fix")}
-
-
-def bt_iphone_state() -> dict[str, Any]:
-    return {"applied": exists(IPHONE_DROPIN), **request_state("bt_iphone")}
-
-
-def request_bt_fix(name: str, action: str) -> None:
-    if name in {"bt_fix", "bt_iphone"} and action in {"apply", "restore"}:
-        request(name, action)
+def request_bluetooth(action: str) -> None:
+    if action in {"fix", "undo"}:
+        request("bluetooth", action)
 
 
 # -- Who is calling -----------------------------------------------------------------

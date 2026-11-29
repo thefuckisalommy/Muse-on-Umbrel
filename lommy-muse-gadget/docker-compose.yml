@@ -32,7 +32,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       # Host BlueZ over D-Bus, for Bluetooth LE pairing.
       - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
-      # Written only when you apply a Bluetooth fix in the web UI.
+      # Bluetooth setup for pairing, like Meta's installer (bt_fix.py).
       - /etc/bluetooth:/host-bluetooth:rw
       - /etc/systemd/system:/host-systemd:rw
       - /etc/localtime:/etc/localtime:ro

@@ -3,6 +3,7 @@
 #   - the web UI (status.py) as 'museui'
 #   - the musegadget daemon as 'gadget', once an SDK token exists
 #   - `musegadget pair` as 'gadget', when the UI asks
+# and sets up the host's Bluetooth for pairing (bt_fix.py), like install.sh.
 #
 # Muse's commands run as 'gadget', so gadget must not control its own
 # permissions. The UI writes requests to /data/control/ui; this loop reads
@@ -176,10 +177,9 @@ handle_docker_request() {
     "${RC[@]}" result docker_access "$want" true "$msg"
 }
 
-handle_bt_requests() {
-    if [[ -e "$UI/bt_fix.request" || -e "$UI/bt_iphone.request" ]]; then
-        python3 /opt/musegadget/bt_fix.py || true
-    fi
+handle_bluetooth_request() {
+    [[ -e "$UI/bluetooth.request" ]] || return 0
+    python3 /opt/musegadget/bt_fix.py request || true
 }
 
 handle_pair_request() {
@@ -248,11 +248,13 @@ chmod 700 "$STATE"
 "${RC[@]}" setup
 "${RC[@]}" migrate || log "migration of old settings failed; continuing"
 apply_docker_group
+# Set up the host's Bluetooth for pairing, like upstream's installer does.
+python3 /opt/musegadget/bt_fix.py auto || log "Bluetooth setup failed; see the web UI"
 trap shutdown TERM INT
 start_ui
 
 while true; do
-    handle_bt_requests
+    handle_bluetooth_request
     handle_docker_request
     handle_pair_request
     sync_device_info

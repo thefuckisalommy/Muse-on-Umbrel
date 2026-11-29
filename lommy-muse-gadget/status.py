@@ -97,8 +97,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(f"<h1>{html.escape(reason)}</h1>", 403)
             return
         url = urllib.parse.urlparse(self.path)
-        if url.path == "/bluetooth":
-            self.render(pages.bluetooth(), "bluetooth")
+        if url.path == "/bluetooth":  # old bookmark: it's all on Home now
+            self.redirect("/")
             return
         if url.path != "/":
             self.send_html("<h1>Not found</h1>", 404)
@@ -200,10 +200,10 @@ class Handler(BaseHTTPRequestHandler):
             self.error(form, msg)
 
 
-def bt_route(name: str, action: str) -> Callable[[Handler, Form], None]:
+def bluetooth_route(action: str) -> Callable[[Handler, Form], None]:
     def route(handler: Handler, _form: Form) -> None:
-        state.request_bt_fix(name, action)
-        handler.redirect("/bluetooth")
+        state.request_bluetooth(action)
+        handler.redirect("/")
 
     return route
 
@@ -213,10 +213,8 @@ ROUTES: dict[str, Callable[[Handler, Form], None]] = {
     "/reset-token": Handler.post_reset_token,
     "/pair": Handler.post_pair,
     "/docker-toggle": Handler.post_docker_toggle,
-    "/bluetooth/apply": bt_route("bt_fix", "apply"),
-    "/bluetooth/restore": bt_route("bt_fix", "restore"),
-    "/bluetooth/iphone-apply": bt_route("bt_iphone", "apply"),
-    "/bluetooth/iphone-restore": bt_route("bt_iphone", "restore"),
+    "/bluetooth/fix": bluetooth_route("fix"),
+    "/bluetooth/undo": bluetooth_route("undo"),
     "/integrations/set": Handler.post_integration_set,
     "/integrations/toggle": Handler.post_integration_toggle,
     "/integrations/test": Handler.post_integration_test,
